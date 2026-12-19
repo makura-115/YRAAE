@@ -1,0 +1,12 @@
+# PyTorch CUDA is installed separately by setup.bat from https://download.pytorch.org/whl/cu128
+numpy>=1.26,<2.3
+scipy>=1.13
+soundfile>=0.12
+sounddevice>=0.5
+huggingface-hub>=0.25
+omegaconf>=2.3
+Pillow>=10.0
+PySide6>=6.8
+winrt-Windows.Media.Control>=3.0
+winrt-Windows.Foundation>=3.0
+winrt-Windows.Foundation.Collections>=3.0

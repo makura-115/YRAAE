@@ -1,0 +1,45 @@
+# Virtual environments & caches
+.venv/
+venv/
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Third-party repos & downloaded AI model weights (auto-fetched by setup.bat)
+third_party/
+weights/
+*.bin
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+
+# Local audio files, test outputs & user-specific settings
+inputs/
+outputs/
+config.json
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.aac
+*.opus
+*.ogg
+*.mp4
+
+# Built native launcher binary (auto-compiled locally from launcher/YRAAE.cs by setup.bat)
+YRAAE.exe
+ApolloSR.exe
+
+# Optional Step 1 offline FlashSR comparison files (kept local, excluded from public Apollo repo)
+src/flashsr_runner.py
+src/plotting.py
+step1_compare.py
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
