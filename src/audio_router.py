@@ -94,6 +94,17 @@ def is_self_loop_route(in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> boo
     return is_virtual_cable_input(in_dev) and is_virtual_cable_output(out_dev)
 
 
+def _make_wasapi_extra():
+    """Return WasapiSettings(auto_convert=True) so 48 kHz streams work on 96/192/384 kHz DACs."""
+    wasapi_cls = getattr(sd, "WasapiSettings", None)
+    if callable(wasapi_cls):
+        try:
+            return wasapi_cls(auto_convert=True)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
 def check_audio_device_format(
     in_dev: AudioDeviceInfo,
     out_dev: AudioDeviceInfo,
@@ -106,10 +117,14 @@ def check_audio_device_format(
             f"Virtual cable feedback loop detected: '{in_dev.name}' -> '{out_dev.name}'. "
             "Select a physical DAC/speakers as output."
         )
+    extra = _make_wasapi_extra()
     check_in = getattr(sd, "check_input_settings", None)
     if callable(check_in):
         try:
-            check_in(device=in_dev.index, channels=channels, dtype="float32", samplerate=sr)
+            if extra is not None:
+                check_in(device=in_dev.index, channels=channels, dtype="float32", samplerate=sr, extra_settings=extra)
+            else:
+                check_in(device=in_dev.index, channels=channels, dtype="float32", samplerate=sr)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(
                 f"Input device [{in_dev.index}] '{in_dev.name}' does not support "
@@ -118,7 +133,10 @@ def check_audio_device_format(
     check_out = getattr(sd, "check_output_settings", None)
     if callable(check_out):
         try:
-            check_out(device=out_dev.index, channels=channels, dtype="float32", samplerate=sr)
+            if extra is not None:
+                check_out(device=out_dev.index, channels=channels, dtype="float32", samplerate=sr, extra_settings=extra)
+            else:
+                check_out(device=out_dev.index, channels=channels, dtype="float32", samplerate=sr)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(
                 f"Output device [{out_dev.index}] '{out_dev.name}' does not support "
@@ -641,10 +659,16 @@ class RealtimeAudioRouter:
             self._stop_event.set()
 
     def _open_stream(self, cls, **kwargs):
+        extra = _make_wasapi_extra()
+        if extra is not None:
+            try:
+                return cls(**kwargs, extra_settings=extra, finished_callback=self._on_stream_finished)
+            except TypeError:
+                pass
         try:
             return cls(**kwargs, finished_callback=self._on_stream_finished)
         except TypeError:
-            # Compatibility with simple test mocks that don't accept finished_callback
+            # Compatibility with simple test mocks that don't accept finished_callback/extra_settings
             return cls(**kwargs)
 
     def start(self) -> None:
