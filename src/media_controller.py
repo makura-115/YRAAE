@@ -485,6 +485,8 @@ class WindowsMediaController:
                     return
                 ok = await sess.try_toggle_play_pause_async()
                 with self._lock:
+                    if self._session_gen != gen:
+                        return
                     self._last_command_error = "" if ok else "play/pause rejected"
                 await asyncio.sleep(0.1)
                 await self._refresh_once()
@@ -508,6 +510,8 @@ class WindowsMediaController:
                     return
                 ok = await sess.try_skip_previous_async()
                 with self._lock:
+                    if self._session_gen != gen:
+                        return
                     self._last_command_error = "" if ok else "skip previous rejected"
                 await asyncio.sleep(0.2)
                 await self._refresh_once()
@@ -531,6 +535,8 @@ class WindowsMediaController:
                     return
                 ok = await sess.try_skip_next_async()
                 with self._lock:
+                    if self._session_gen != gen:
+                        return
                     self._last_command_error = "" if ok else "skip next rejected"
                 await asyncio.sleep(0.2)
                 await self._refresh_once()

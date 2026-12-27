@@ -84,15 +84,28 @@ def get_wasapi_devices() -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo]]:
 
 
 def is_virtual_cable_input(dev: AudioDeviceInfo) -> bool:
-    """Strictly match VB-Cable capture endpoint ('CABLE Output'), excluding VoiceMeeter/mics."""
-    u = dev.name.upper()
-    return "CABLE OUTPUT" in u and "VOICEMEETER" not in u
+    """Strictly match VB-Cable capture endpoint ('CABLE Output'), excluding mics & VoiceMeeter."""
+    u = dev.name.strip().upper()
+    if "VOICEMEETER" in u:
+        return False
+    return (
+        u == "CABLE OUTPUT"
+        or u.startswith("CABLE OUTPUT (")
+        or ("VB-AUDIO" in u and "CABLE" in u and "OUTPUT" in u)
+    )
 
 
 def is_virtual_cable_output(dev: AudioDeviceInfo) -> bool:
     """Strictly match VB-Cable playback endpoint ('CABLE Input' / 'CABLE In 16ch')."""
-    u = dev.name.upper()
-    return ("CABLE INPUT" in u or "CABLE IN 16CH" in u) and "VOICEMEETER" not in u
+    u = dev.name.strip().upper()
+    if "VOICEMEETER" in u:
+        return False
+    return (
+        u in ("CABLE INPUT", "CABLE IN 16CH")
+        or u.startswith("CABLE INPUT (")
+        or u.startswith("CABLE IN 16CH (")
+        or ("VB-AUDIO" in u and "CABLE" in u and ("INPUT" in u or "IN 16CH" in u))
+    )
 
 
 def is_self_loop_route(in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> bool:
@@ -526,6 +539,7 @@ class RealtimeAudioRouter:
         self._need_resampler_reset = False
         self._primed_hops_since_start = 0
         self._last_hop_was_silent: Optional[bool] = None
+        self._initial_hop_infer_sec: Optional[float] = None
 
         # Ring buffers (capacity ~6s input, ~8s output)
         self.in_ring = StereoRingBuffer(capacity_frames=self.sr * 6, channels=self.channels)
@@ -637,13 +651,18 @@ class RealtimeAudioRouter:
 
     def _input_callback(self, indata, frames, time_info, status) -> None:
         try:
+            host_overflow = False
             if status:
                 self.host_status_events += 1
                 if getattr(status, "input_overflow", False):
                     self.host_input_overflows += 1
-                    self.in_ring.mark_discontinuity()
+                    host_overflow = True
             data = np.asarray(indata, dtype=np.float32)
-            self.in_ring.write(data)
+            if host_overflow:
+                # Atomically discard pre-gap samples & bump discontinuity_seq under the same lock
+                self.in_ring.write_after_discontinuity(data)
+            else:
+                self.in_ring.write(data)
             with self._tap_lock:
                 if len(data) == len(self._tap_in):
                     self._tap_in[:] = data
@@ -664,7 +683,8 @@ class RealtimeAudioRouter:
 
     def _reset_dsp_if_needed(self) -> None:
         if self._dsp_was_active and self.dsp_chain is not None:
-            self.dsp_chain.reset_state(fade_in=True)
+            # Reset IIR states to zero and crossfade continuously from dry on re-entry (zero step to 0.0!)
+            self.dsp_chain.reset_state(fade_in=False, crossfade_from_dry=True)
             self._dsp_was_active = False
 
     def _output_callback(self, outdata, frames, time_info, status) -> None:
@@ -846,11 +866,14 @@ class RealtimeAudioRouter:
             return
         self._buf_ema_frames = 0.85 * self._buf_ema_frames + 0.15 * avail
 
-        # Compensate expected post-hop occupancy for steady-state GPU inference duration so
-        # matched clocks never falsely trigger drift correction when transitioning silence <-> active.
-        infer_ms = 0.0 if is_silent else float(getattr(self.processor.stats, "avg_infer_ms", 0.0))
-        infer_frames = min((infer_ms / 1000.0) * self.sr, float(self.prebuffer_frames) * 0.9)
-        target_frames = self._target_post_hop_frames - infer_frames
+        # Compensate expected post-hop occupancy ONLY for the shift in GPU inference time
+        # relative to hop 0 (when the priming timer started). Works identically whether
+        # playback starts on silence (initial=0) OR starts on active audio (initial=infer_0).
+        cur_infer_sec = 0.0 if is_silent else (float(getattr(self.processor.stats, "avg_infer_ms", 0.0)) / 1000.0)
+        base_infer_sec = 0.0 if self._initial_hop_infer_sec is None else self._initial_hop_infer_sec
+        delta_infer_sec = cur_infer_sec - base_infer_sec
+        delta_frames = float(np.clip(delta_infer_sec * self.sr, -float(self.prebuffer_frames) * 0.9, float(self.prebuffer_frames) * 0.9))
+        target_frames = self._target_post_hop_frames - delta_frames
 
         err = self._buf_ema_frames - target_frames
         if abs(err) <= self._drift_deadband_frames:
@@ -871,6 +894,11 @@ class RealtimeAudioRouter:
         if not self._prime_hop_seen:
             self._prime_hop_seen = True
             self._prime_hold_remaining = self.prebuffer_frames
+            is_sil0 = bool(self.processor.stats.is_silent)
+            inf0_ms = float(getattr(self.processor.stats, "last_infer_ms", 0.0)) or float(
+                getattr(self.processor.stats, "avg_infer_ms", 0.0)
+            )
+            self._initial_hop_infer_sec = 0.0 if is_sil0 else (inf0_ms / 1000.0)
 
         # Safety ceiling trim if drift ever exceeded servo capacity
         avail = self.out_ring.available()
@@ -962,6 +990,7 @@ class RealtimeAudioRouter:
         self._prime_hold_remaining = self.prebuffer_frames
         self._primed_hops_since_start = 0
         self._last_hop_was_silent = None
+        self._initial_hop_infer_sec = None
         self._need_resume_fade = False
         self._current_mix = 0.0 if self.bypass else float(np.clip(self.wet_mix, 0.0, 1.0))
         self._current_gain = 0.0

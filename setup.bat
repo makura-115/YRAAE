@@ -80,28 +80,42 @@ if errorlevel 1 (
 if not exist "third_party\Apollo\look2hear\models\apollo.py" (
     echo [4/7] Cloning upstream JusperLee/Apollo at pinned commit %APOLLO_COMMIT%...
     if not exist "third_party" mkdir third_party
-    if exist "third_party\.Apollo.tmp" rmdir /s /q "third_party\.Apollo.tmp"
-    git init "third_party\.Apollo.tmp"
+    set "APOLLO_TMP=third_party\.Apollo.tmp.!RANDOM!!RANDOM!"
+    if exist "!APOLLO_TMP!" rmdir /s /q "!APOLLO_TMP!"
+    git init "!APOLLO_TMP!"
     if errorlevel 1 goto :fail
-    git -C "third_party\.Apollo.tmp" remote add origin https://github.com/JusperLee/Apollo.git
-    if errorlevel 1 goto :fail
-    git -C "third_party\.Apollo.tmp" fetch --depth 1 origin %APOLLO_COMMIT%
+    git -C "!APOLLO_TMP!" remote add origin https://github.com/JusperLee/Apollo.git
     if errorlevel 1 (
-        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
         goto :fail
     )
-    git -C "third_party\.Apollo.tmp" checkout --detach FETCH_HEAD
+    git -C "!APOLLO_TMP!" fetch --depth 1 origin %APOLLO_COMMIT%
     if errorlevel 1 (
-        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
+        goto :fail
+    )
+    git -C "!APOLLO_TMP!" checkout --detach FETCH_HEAD
+    if errorlevel 1 (
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
+        goto :fail
+    )
+    set "STAGE_COMMIT="
+    for /f "usebackq tokens=*" %%H in (`git -C "!APOLLO_TMP!" rev-parse HEAD`) do set "STAGE_COMMIT=%%H"
+    if /i not "!STAGE_COMMIT!"=="%APOLLO_COMMIT%" (
+        echo [ERROR] Staged Apollo commit mismatch: !STAGE_COMMIT!
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
         goto :fail
     )
     if exist "third_party\Apollo" (
         echo [ERROR] Incomplete third_party\Apollo exists. Remove it manually and re-run setup.bat.
-        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
         goto :fail
     )
-    move "third_party\.Apollo.tmp" "third_party\Apollo" >nul
-    if errorlevel 1 goto :fail
+    move "!APOLLO_TMP!" "third_party\Apollo" >nul
+    if errorlevel 1 (
+        rmdir /s /q "!APOLLO_TMP!" >nul 2>&1
+        goto :fail
+    )
 ) else (
     echo [4/7] Verifying existing third_party\Apollo commit...
 )

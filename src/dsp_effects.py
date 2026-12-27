@@ -121,8 +121,11 @@ class DSPFinishChain:
         self.channels = int(channels)
         self.params = params if params is not None else DSPParams()
 
-        # Pre-computed Butterworth filters for 2x oversampled Harmonic Exciter
+        # Band-limit Exciter sidechain input to 5.5 kHz .. 13.5 kHz so audible harmonic sparkle
+        # (2nd/3rd harmonics = 11..24 kHz) is preserved while ultrasonic 17-18 kHz fundamentals
+        # cannot generate 5th-harmonic foldback aliasing at 96 kHz (5*17k=85k -> 11kHz).
         self._exc_hp_in = butter(2, min(5500.0, sr * 0.42), btype="highpass", fs=sr, output="sos")
+        self._exc_lp_in = butter(4, min(13500.0, sr * 0.30), btype="lowpass", fs=sr, output="sos")
         self._exc_hp_out = butter(2, min(7000.0, sr * 0.44), btype="highpass", fs=sr, output="sos")
         # 6th-order Elliptic anti-imaging / anti-aliasing lowpass at 2x rate:
         # +/-0.1 dB flat passband up to 19.2 kHz (0.40 * sr) with >=70 dB stopband rejection by 30 kHz.
@@ -145,6 +148,7 @@ class DSPFinishChain:
         self._cur_width = self._snapshot.stereo_width
         self._ramp_step = 1.0 / max(1, int(0.015 * self.sr))  # 15 ms smooth transitions
         self._need_recovery_fade = False
+        self._reset_to_dry_mix = False
         self.nonfinite_events = 0
 
         self._init_filter_states()
@@ -152,6 +156,7 @@ class DSPFinishChain:
     def _init_filter_states(self) -> None:
         self._zi_eq = np.zeros((3, 2, self.channels), dtype=np.float64)
         self._zi_exc_in = np.zeros((self._exc_hp_in.shape[0], 2, self.channels), dtype=np.float64)
+        self._zi_exc_lp_in = np.zeros((self._exc_lp_in.shape[0], 2, self.channels), dtype=np.float64)
         self._zi_exc_up = np.zeros((self._exc_aa_up.shape[0], 2, self.channels), dtype=np.float64)
         self._zi_exc_dn = np.zeros((self._exc_aa_dn.shape[0], 2, self.channels), dtype=np.float64)
         self._zi_exc_out = np.zeros((self._exc_hp_out.shape[0], 2, self.channels), dtype=np.float64)
@@ -179,11 +184,13 @@ class DSPFinishChain:
             eq_version=eq_version,
         )
 
-    def reset_state(self, fade_in: bool = False) -> None:
+    def reset_state(self, fade_in: bool = False, crossfade_from_dry: bool = False) -> None:
         """Request clean filter state reset (safe to call from UI or audio thread)."""
         self._reset_flag = True
         if fade_in:
             self._need_recovery_fade = True
+        if crossfade_from_dry:
+            self._reset_to_dry_mix = True
 
     def update(self, **kwargs) -> None:
         """Compute new coefficients on caller thread and atomically publish immutable snapshot."""
@@ -216,6 +223,7 @@ class DSPFinishChain:
     def _run_oversampled_exciter(self, x: np.ndarray, exc_vec: np.ndarray) -> np.ndarray:
         """2x oversampled asymmetric soft-saturation exciter to avoid audible aliasing."""
         hi, self._zi_exc_in = sosfilt(self._exc_hp_in, x, axis=0, zi=self._zi_exc_in)
+        hi, self._zi_exc_lp_in = sosfilt(self._exc_lp_in, hi, axis=0, zi=self._zi_exc_lp_in)
 
         # 2x zero-stuffed upsampling + anti-imaging filter
         n, c = hi.shape
@@ -250,6 +258,10 @@ class DSPFinishChain:
             self._applied_eq_sos = snap.eq_sos
             self._applied_eq_active = snap.eq_active
             self._applied_exc_active = snap.exciter > 1e-4
+            if self._reset_to_dry_mix:
+                self._reset_to_dry_mix = False
+                # Smoothly crossfade from continuous dry signal into fresh DSP output (zero drop to 0.0!)
+                self._cur_dsp_mix = 0.0
 
         # Strict NaN/Inf defense on input
         if not bool(np.isfinite(frames).all()):
@@ -280,6 +292,7 @@ class DSPFinishChain:
             if not self._applied_exc_active:
                 # Clear stale exciter IIR states on re-enable
                 self._zi_exc_in.fill(0.0)
+                self._zi_exc_lp_in.fill(0.0)
                 self._zi_exc_up.fill(0.0)
                 self._zi_exc_dn.fill(0.0)
                 self._zi_exc_out.fill(0.0)
@@ -289,6 +302,7 @@ class DSPFinishChain:
             if target_exc <= 1e-4 and self._cur_exciter <= 1e-4:
                 self._applied_exc_active = False
                 self._zi_exc_in.fill(0.0)
+                self._zi_exc_lp_in.fill(0.0)
                 self._zi_exc_up.fill(0.0)
                 self._zi_exc_dn.fill(0.0)
                 self._zi_exc_out.fill(0.0)

@@ -307,52 +307,96 @@ def _safe_str(val, default: str) -> str:
     return val if isinstance(val, str) else default
 
 
-def validate_config(raw: object) -> dict:
-    """Validate and clamp loaded config values against schema defaults."""
+def _validate_config_strict(raw: object) -> Tuple[dict, bool]:
+    """Validate config dict, returning (clamped_cfg, had_invalid_field)."""
     cfg = dict(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
-        return cfg
+        return cfg, True
 
-    model = _safe_str(raw.get("model"), cfg["model"])
-    cfg["model"] = model if model in ("official", "universal") else DEFAULT_CONFIG["model"]
+    bad = False
 
-    preset = _safe_str(raw.get("preset"), cfg["preset"])
-    cfg["preset"] = preset if preset in PRESETS else DEFAULT_CONFIG["preset"]
+    def _chk_str(key: str, default: str, allowed: Optional[Tuple[str, ...]] = None) -> str:
+        nonlocal bad
+        if key not in raw:
+            return default
+        v = raw[key]
+        if not isinstance(v, str) or (allowed is not None and v not in allowed):
+            bad = True
+            return default
+        return v
 
-    rmode = _safe_str(raw.get("restore_mode"), cfg["restore_mode"])
-    cfg["restore_mode"] = rmode if rmode in RESTORE_MODES else DEFAULT_CONFIG["restore_mode"]
+    def _chk_bool(key: str, default: bool) -> bool:
+        nonlocal bad
+        if key not in raw:
+            return default
+        v = raw[key]
+        if not isinstance(v, bool):
+            bad = True
+            return default
+        return v
 
-    cfg["crossover_hz"] = _safe_float(raw.get("crossover_hz"), DEFAULT_CONFIG["crossover_hz"], 6000.0, 18000.0)
-    cfg["wet_mix"] = _safe_float(raw.get("wet_mix"), DEFAULT_CONFIG["wet_mix"], 0.0, 1.0)
-    cfg["dsp_enabled"] = _safe_bool(raw.get("dsp_enabled"), DEFAULT_CONFIG["dsp_enabled"])
-    cfg["exciter"] = _safe_float(raw.get("exciter"), DEFAULT_CONFIG["exciter"], 0.0, 1.0)
-    cfg["eq_low_db"] = _safe_float(raw.get("eq_low_db"), DEFAULT_CONFIG["eq_low_db"], -6.0, 6.0)
-    cfg["eq_mid_db"] = _safe_float(raw.get("eq_mid_db"), DEFAULT_CONFIG["eq_mid_db"], -6.0, 6.0)
-    cfg["eq_air_db"] = _safe_float(raw.get("eq_air_db"), DEFAULT_CONFIG["eq_air_db"], -6.0, 6.0)
-    cfg["stereo_width"] = _safe_float(raw.get("stereo_width"), DEFAULT_CONFIG["stereo_width"], 0.80, 1.40)
-    cfg["output_volume"] = _safe_float(raw.get("output_volume"), DEFAULT_CONFIG["output_volume"], 0.0, 1.0)
-    cfg["muted"] = _safe_bool(raw.get("muted"), DEFAULT_CONFIG["muted"])
-    cfg["input_device_name"] = _safe_str(raw.get("input_device_name"), "")
-    cfg["output_device_name"] = _safe_str(raw.get("output_device_name"), "")
-    cfg["allow_non_cable_autostart"] = _safe_bool(raw.get("allow_non_cable_autostart"), False)
+    def _chk_float(key: str, default: float, lo: float, hi: float) -> float:
+        nonlocal bad
+        if key not in raw:
+            return default
+        v = raw[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            bad = True
+            return default
+        f = float(v)
+        if not math.isfinite(f):
+            bad = True
+            return default
+        return float(min(max(f, lo), hi))
 
-    sr_raw = raw.get("sr", DEFAULT_CONFIG["sr"])
-    try:
-        sr_int = int(sr_raw) if not isinstance(sr_raw, bool) else DEFAULT_CONFIG["sr"]
-    except (TypeError, ValueError):
-        sr_int = DEFAULT_CONFIG["sr"]
-    cfg["sr"] = sr_int if sr_int in (44100, 48000, 96000) else DEFAULT_CONFIG["sr"]
+    cfg["model"] = _chk_str("model", DEFAULT_CONFIG["model"], ("official", "universal"))
+    cfg["preset"] = _chk_str("preset", DEFAULT_CONFIG["preset"], tuple(PRESETS.keys()))
+    cfg["restore_mode"] = _chk_str("restore_mode", DEFAULT_CONFIG["restore_mode"], RESTORE_MODES)
+    cfg["crossover_hz"] = _chk_float("crossover_hz", DEFAULT_CONFIG["crossover_hz"], 6000.0, 18000.0)
+    cfg["wet_mix"] = _chk_float("wet_mix", DEFAULT_CONFIG["wet_mix"], 0.0, 1.0)
+    cfg["dsp_enabled"] = _chk_bool("dsp_enabled", DEFAULT_CONFIG["dsp_enabled"])
+    cfg["exciter"] = _chk_float("exciter", DEFAULT_CONFIG["exciter"], 0.0, 1.0)
+    cfg["eq_low_db"] = _chk_float("eq_low_db", DEFAULT_CONFIG["eq_low_db"], -6.0, 6.0)
+    cfg["eq_mid_db"] = _chk_float("eq_mid_db", DEFAULT_CONFIG["eq_mid_db"], -6.0, 6.0)
+    cfg["eq_air_db"] = _chk_float("eq_air_db", DEFAULT_CONFIG["eq_air_db"], -6.0, 6.0)
+    cfg["stereo_width"] = _chk_float("stereo_width", DEFAULT_CONFIG["stereo_width"], 0.80, 1.40)
+    cfg["output_volume"] = _chk_float("output_volume", DEFAULT_CONFIG["output_volume"], 0.0, 1.0)
+    cfg["muted"] = _chk_bool("muted", DEFAULT_CONFIG["muted"])
+    cfg["input_device_name"] = _chk_str("input_device_name", "")
+    cfg["output_device_name"] = _chk_str("output_device_name", "")
+    cfg["allow_non_cable_autostart"] = _chk_bool("allow_non_cable_autostart", False)
+
+    if "sr" in raw:
+        sr_raw = raw["sr"]
+        if isinstance(sr_raw, bool) or not isinstance(sr_raw, int) or sr_raw not in (44100, 48000, 96000):
+            bad = True
+            cfg["sr"] = DEFAULT_CONFIG["sr"]
+        else:
+            cfg["sr"] = sr_raw
+
+    return cfg, bad
+
+
+def validate_config(raw: object) -> dict:
+    """Validate and clamp loaded config values against schema defaults."""
+    cfg, _ = _validate_config_strict(raw)
     return cfg
 
 
 def load_config_with_status() -> Tuple[dict, bool]:
-    """Load config.json, returning (validated_cfg, was_corrupt)."""
+    """Load config.json once, returning (validated_cfg, was_corrupt)."""
     if CONFIG_PATH.is_file():
         try:
             loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
                 raise ValueError("config.json root must be a JSON object")
-            return validate_config(loaded), False
+            cfg, had_invalid = _validate_config_strict(loaded)
+            if had_invalid:
+                logger.warning("config.json contained invalid field types; holding auto-start with safe volume.")
+                if "output_volume" not in loaded or isinstance(loaded.get("output_volume"), bool) or not isinstance(loaded.get("output_volume"), (int, float)):
+                    cfg["output_volume"] = 0.50
+                return cfg, True
+            return cfg, False
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to parse config.json (%s); holding auto-start with safe defaults.", exc)
             safe_cfg = dict(DEFAULT_CONFIG)
@@ -364,6 +408,9 @@ def load_config_with_status() -> Tuple[dict, bool]:
 def load_config() -> dict:
     cfg, _ = load_config_with_status()
     return cfg
+
+
+_DEFAULT_LOAD_CONFIG = load_config
 
 
 def save_config(cfg: dict) -> Optional[str]:
@@ -414,12 +461,20 @@ class EngineStartWorker(QThread):
         self.dsp_chain = dsp_chain
         self._handoff_lock = threading.Lock()
         self._pending_handoff: Optional[Tuple[int, StreamingApolloProcessor, RealtimeAudioRouter]] = None
+        self._retained_unstopped: Optional[Tuple[int, Optional[StreamingApolloProcessor], RealtimeAudioRouter]] = None
 
     def claim_handoff(self) -> Optional[Tuple[int, StreamingApolloProcessor, RealtimeAudioRouter]]:
         """Atomically claim launched (gen, processor, router) exactly once (GUI slot or closeEvent)."""
         with self._handoff_lock:
             item = self._pending_handoff
             self._pending_handoff = None
+            return item
+
+    def claim_unstopped(self) -> Optional[Tuple[int, Optional[StreamingApolloProcessor], RealtimeAudioRouter]]:
+        """Atomically claim a router whose rollback stop timed out so GUI retains ownership."""
+        with self._handoff_lock:
+            item = self._retained_unstopped
+            self._retained_unstopped = None
             return item
 
     def run(self) -> None:
@@ -487,6 +542,10 @@ class EngineStartWorker(QThread):
                 stopped = True
                 if router is not None:
                     stopped = router.stop()
+                    if not stopped:
+                        logger.warning("Startup rollback stop() timed out; retaining router ownership for GUI.")
+                        with self._handoff_lock:
+                            self._retained_unstopped = (self.generation, processor, router)
                 if processor is not None and stopped:
                     try:
                         processor.unload()
@@ -501,7 +560,7 @@ class EngineStartWorker(QThread):
 
 
 class EngineStopWorker(QThread):
-    """Stops router and unloads model off the UI thread; always emits completion even on exceptions."""
+    """Stops router and unloads model off the UI thread; stores result atomically for claim."""
 
     stopped = Signal(bool, object, object, str)  # (success, router_if_alive, processor_if_kept, err_msg)
 
@@ -513,6 +572,20 @@ class EngineStopWorker(QThread):
         super().__init__()
         self._router = router
         self._processor = processor
+        self._result_lock = threading.Lock()
+        self._pending_result: Optional[Tuple[bool, object, object, str]] = None
+
+    def claim_result(self) -> Optional[Tuple[bool, object, object, str]]:
+        """Atomically claim the stop outcome (consumed by stopped slot, finished slot, or closeEvent)."""
+        with self._result_lock:
+            res = self._pending_result
+            self._pending_result = None
+            return res
+
+    def _publish_result(self, success: bool, router, processor, err_msg: str) -> None:
+        with self._result_lock:
+            self._pending_result = (success, router, processor, err_msg)
+        self.stopped.emit(success, router, processor, err_msg)
 
     def run(self) -> None:
         err_msg = ""
@@ -520,19 +593,18 @@ class EngineStopWorker(QThread):
             if self._router is not None:
                 ok = self._router.stop()
                 if not ok:
-                    self.stopped.emit(False, self._router, self._processor, "worker stop timed out")
+                    self._publish_result(False, self._router, self._processor, "worker stop timed out")
                     return
                 self._router = None
             if self._processor is not None:
                 self._processor.unload()
                 self._processor = None
-            self.stopped.emit(True, None, None, "")
+            self._publish_result(True, None, None, "")
         except Exception as exc:  # noqa: BLE001
             logger.exception("Exception during EngineStopWorker shutdown")
             err_msg = f"{type(exc).__name__}: {exc}"
-            # If router is already stopped, do not leave UI permanently stuck in STOPPING
             router_alive = self._router is not None and getattr(self._router, "is_worker_alive", False)
-            self.stopped.emit(not router_alive, self._router if router_alive else None, None, err_msg)
+            self._publish_result(not router_alive, self._router if router_alive else None, None, err_msg)
 
 
 class DualSpectrumWidget(QWidget):
@@ -835,15 +907,16 @@ class ApolloConsoleWindow(QMainWindow):
         self.resize(980, 825)
         self.setMinimumSize(900, 765)
 
-        self.cfg, self._config_corrupt = load_config_with_status()
-        # Preserve monkeypatched load_config() in tests if caller patched load_config directly
-        loaded_compat = validate_config(load_config())
-        if not self._config_corrupt:
-            self.cfg = loaded_compat
+        if load_config is _DEFAULT_LOAD_CONFIG:
+            self.cfg, self._config_corrupt = load_config_with_status()
+        else:
+            raw_loaded = load_config()
+            self.cfg, self._config_corrupt = _validate_config_strict(raw_loaded)
         self._saved_input_name: str = str(self.cfg.get("input_device_name", ""))
         self._saved_output_name: str = str(self.cfg.get("output_device_name", ""))
         self._committed_model: str = str(self.cfg.get("model", "official"))
         self._committed_preset: str = str(self.cfg.get("preset", "quality"))
+        self._last_stop_outcome: Optional[Tuple[bool, str]] = None
         self.inputs: List[AudioDeviceInfo] = []
         self.outputs: List[AudioDeviceInfo] = []
 
@@ -1421,17 +1494,20 @@ class ApolloConsoleWindow(QMainWindow):
         with self._live_lock:
             return dict(self._live_settings)
 
-    def _collect_config_dict(self, commit_engine_settings: bool = False) -> dict:
-        """Collect config snapshot. Unapplied dropdown edits are NEVER persisted until engine start succeeds."""
-        if commit_engine_settings:
-            in_dev: Optional[AudioDeviceInfo] = self.cmb_in.currentData()
-            out_dev: Optional[AudioDeviceInfo] = self.cmb_out.currentData()
-            if isinstance(in_dev, AudioDeviceInfo):
-                self._saved_input_name = in_dev.name
-            if isinstance(out_dev, AudioDeviceInfo):
-                self._saved_output_name = out_dev.name
-            self._committed_model = str(self.cmb_model.currentData() or self._committed_model)
-            self._committed_preset = str(self.cmb_preset.currentData() or self._committed_preset)
+    def _collect_config_dict(
+        self,
+        committed_engine: Optional[Tuple[str, str, str, str]] = None,
+    ) -> dict:
+        """Collect config snapshot. Unapplied dropdown edits are NEVER persisted; only launched engine settings commit."""
+        if committed_engine is not None:
+            in_name, out_name, model_key, preset_key = committed_engine
+            if in_name != self._saved_input_name:
+                # Never inherit an old non-cable autostart permission onto a different input device
+                self.cfg["allow_non_cable_autostart"] = False
+            self._saved_input_name = in_name
+            self._saved_output_name = out_name
+            self._committed_model = model_key
+            self._committed_preset = preset_key
 
         self.cfg.update(
             {
@@ -1448,7 +1524,7 @@ class ApolloConsoleWindow(QMainWindow):
                 "stereo_width": self.sld_width.value() / 100.0,
                 "output_volume": self.sld_volume.value() / 100.0,
                 "muted": bool(self.muted),
-                # Preserve committed device route (never leak unapplied Mic selections on volume save!)
+                # Preserve committed device route (never leak unapplied Mic selections on volume save or mid-load!)
                 "input_device_name": self._saved_input_name,
                 "output_device_name": self._saved_output_name,
                 "allow_non_cable_autostart": bool(self.cfg.get("allow_non_cable_autostart", False)),
@@ -1459,7 +1535,7 @@ class ApolloConsoleWindow(QMainWindow):
     def _schedule_config_save(self) -> None:
         if self._restoring:
             return
-        self._collect_config_dict(commit_engine_settings=False)
+        self._collect_config_dict()
         self._config_dirty = True
         self._save_timer.start()
 
@@ -1467,16 +1543,19 @@ class ApolloConsoleWindow(QMainWindow):
         if self._restoring or not self._config_dirty:
             return
         self._save_timer.stop()
-        snapshot = self._collect_config_dict(commit_engine_settings=False)
+        snapshot = self._collect_config_dict()
         self._config_dirty = False
         err = save_config(snapshot)
         if isinstance(err, str) and err:
             self.lbl_telemetry.setText(f"WARN: 設定の保存に失敗しました ({err})")
 
-    def _collect_and_save_config(self, commit_engine_settings: bool = False) -> None:
+    def _collect_and_save_config(
+        self,
+        committed_engine: Optional[Tuple[str, str, str, str]] = None,
+    ) -> None:
         if self._restoring:
             return
-        self._collect_config_dict(commit_engine_settings=commit_engine_settings)
+        self._collect_config_dict(committed_engine=committed_engine)
         self._config_dirty = True
         self._flush_config_save()
 
@@ -1703,19 +1782,49 @@ class ApolloConsoleWindow(QMainWindow):
         self.start_worker = worker
         worker.start()
 
+    def _reclaim_start_worker_resources(self, worker: EngineStartWorker) -> None:
+        """Reclaim any unclaimed launched router OR unstopped rollback router from start_worker."""
+        unclaimed = worker.claim_handoff()
+        if unclaimed is not None:
+            _, proc, rtr = unclaimed
+            self.processor = proc
+            self.router = rtr
+        unstopped = worker.claim_unstopped()
+        if unstopped is not None:
+            _, proc, rtr = unstopped
+            self.processor = proc
+            self.router = rtr
+            self._close_stop_failed = self._closing
+            self.btn_start.setEnabled(not self._closing)
+            self.btn_stop.setEnabled(True)
+            self.lbl_status_dot.setText("◐ STOPPING")
+            self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+            self.lbl_telemetry.setText(
+                "WARN: 起動キャンセル時のワーカー停止がタイムアウトしました。数秒後に STOP を再試行してください。"
+            )
+
     def _on_start_worker_finished(self) -> None:
         worker = self.start_worker
         if worker is not None and not worker.isRunning():
-            # If closing or stale, reclaim any unclaimed handoff so nothing leaks
             if self._closing:
-                unclaimed = worker.claim_handoff()
-                if unclaimed is not None:
-                    _, proc, rtr = unclaimed
-                    self.processor = proc
-                    self.router = rtr
+                self._reclaim_start_worker_resources(worker)
                 self.start_worker = None
                 self._continue_deferred_close()
                 return
+            # Even when not closing, reclaim any router whose rollback stop timed out
+            unstopped = worker.claim_unstopped()
+            if unstopped is not None:
+                _, proc, rtr = unstopped
+                self.is_loading = False
+                self.processor = proc
+                self.router = rtr
+                self.btn_start.setEnabled(True)
+                self.btn_stop.setEnabled(True)
+                self.lbl_status_dot.setText("◐ STOPPING")
+                self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+                self.lbl_telemetry.setText(
+                    "WARN: 起動ロールバックのワーカー停止がタイムアウトしました。数秒後に STOP を再試行してください。"
+                )
             self.start_worker = None
 
     def stop_engine_async(self, error_msg: Optional[str] = None) -> None:
@@ -1730,6 +1839,7 @@ class ApolloConsoleWindow(QMainWindow):
             return
 
         self._pending_error_msg = error_msg
+        self._last_stop_outcome = None
         router = self.router
         processor = self.processor
         self.router = None
@@ -1750,13 +1860,12 @@ class ApolloConsoleWindow(QMainWindow):
         self.stop_worker = worker
         worker.start()
 
-    def _on_stop_worker_finished(self) -> None:
-        if self.stop_worker is not None and not self.stop_worker.isRunning():
-            self.stop_worker = None
-        if self._closing:
-            self._continue_deferred_close()
-
-    def _on_engine_stopped(self, success: bool, router, processor, stop_err: str) -> None:
+    def _apply_stop_result(self, res: Optional[Tuple[bool, object, object, str]]) -> None:
+        """Record stop outcome once (safe to call from stopped slot, finished slot, or closeEvent)."""
+        if res is None:
+            return
+        success, router, processor, stop_err = res
+        self._last_stop_outcome = (success, stop_err)
         if not success:
             self.router = router
             self.processor = processor
@@ -1771,15 +1880,41 @@ class ApolloConsoleWindow(QMainWindow):
                 f"WARN: 推論ワーカーの停止完了を待機中です{detail}。数秒後に再試行してください。"
             )
             logger.warning("Engine stop did not complete cleanly: %s", stop_err or "timeout")
+        else:
+            self._close_stop_failed = False
+
+    def _on_engine_stopped(self, success: bool, router, processor, stop_err: str) -> None:
+        worker = self.stop_worker
+        claimed = worker.claim_result() if worker is not None else (success, router, processor, stop_err)
+        self._apply_stop_result(claimed)
+
+    def _on_stop_worker_finished(self) -> None:
+        """Single authoritative completion point after EngineStopWorker.run() has returned."""
+        worker = self.stop_worker
+        if worker is not None:
+            self._apply_stop_result(worker.claim_result())
+            if not worker.isRunning():
+                self.stop_worker = None
+
+        outcome = self._last_stop_outcome
+        self._last_stop_outcome = None
+        if outcome is None:
+            if self._closing:
+                self._continue_deferred_close()
+            return
+
+        success, stop_err = outcome
+        if not success:
+            # Ownership already restored to self.router/self.processor; do not close or restart
             return
 
         err_msg = self._pending_error_msg or (f"Stop warning: {stop_err}" if stop_err else None)
         self._pending_error_msg = None
         want_restart = self._pending_restart
         self._pending_restart = False
-        self._close_stop_failed = False
 
         if self._closing:
+            self._continue_deferred_close()
             return
 
         if err_msg:
@@ -1817,13 +1952,21 @@ class ApolloConsoleWindow(QMainWindow):
             else:
                 self.router = router
                 self.processor = processor
+                self._close_stop_failed = self._closing
             return
 
         self.is_loading = False
         self.processor = processor
         self.router = router
-        # Commit applied route/model/preset to config.json ONLY after engine actually started
-        self._collect_and_save_config(commit_engine_settings=True)
+        # Commit ONLY the exact route/model/preset that actually started (never unapplied combobox edits!)
+        self._collect_and_save_config(
+            committed_engine=(
+                router.input_device.name,
+                router.output_device.name,
+                str(processor.checkpoint),
+                str(processor.preset.name),
+            )
+        )
 
         # Re-apply latest live UI controls in case user changed them right as startup finished
         snap = self._get_live_settings()
@@ -2035,13 +2178,13 @@ class ApolloConsoleWindow(QMainWindow):
         self.ui_timer.stop()
         self._flush_config_save()
 
-        # Reclaim any launched router sitting in a queued started_ok signal not yet delivered by Qt
+        # Reclaim any launched router or timed-out rollback router from start_worker
         if self.start_worker is not None:
-            unclaimed = self.start_worker.claim_handoff()
-            if unclaimed is not None:
-                _, proc, rtr = unclaimed
-                self.processor = proc
-                self.router = rtr
+            self._reclaim_start_worker_resources(self.start_worker)
+
+        # Claim any queued stop result (e.g. stop timeout posted before Qt delivered stopped slot!)
+        if self.stop_worker is not None:
+            self._apply_stop_result(self.stop_worker.claim_result())
 
         start_busy = self.start_worker is not None and self.start_worker.isRunning()
         stop_busy = self.stop_worker is not None and self.stop_worker.isRunning()
@@ -2054,6 +2197,11 @@ class ApolloConsoleWindow(QMainWindow):
             self.lbl_status_dot.setText("◐ CLOSING")
             self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
             self.lbl_telemetry.setText("Waiting for background worker to finish cleanly before exit...")
+            event.ignore()
+            return
+
+        if self._close_stop_failed:
+            # A stop attempt just timed out and router is still alive; keep window visible so user can retry
             event.ignore()
             return
 

@@ -386,9 +386,12 @@ class ApolloRunner:
         checkpoint: str = "official",
         device: str = "auto",
         weights_dir: Path = DEFAULT_WEIGHTS_DIR,
+        *,
+        expected_sha256: Optional[str] = None,
     ) -> None:
         self.checkpoint = checkpoint
         self.weights_dir = Path(weights_dir)
+        self.expected_sha256 = expected_sha256
         if device == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
@@ -398,7 +401,7 @@ class ApolloRunner:
         self.model_meta: dict = {}
         self.load_time_sec: float = 0.0
 
-    def load(self) -> float:
+    def load(self, expected_sha256: Optional[str] = None) -> float:
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -406,7 +409,10 @@ class ApolloRunner:
 
         t0 = time.perf_counter()
         self.model, self.model_meta = load_apollo_model(
-            self.checkpoint, self.device, self.weights_dir
+            self.checkpoint,
+            self.device,
+            self.weights_dir,
+            expected_sha256=expected_sha256 if expected_sha256 is not None else self.expected_sha256,
         )
         self.adapter = ApolloFP16Adapter(self.model)
         if self.device.type == "cuda":
