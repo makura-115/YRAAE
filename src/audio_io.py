@@ -221,15 +221,17 @@ def additive_high_band(
     n_fft: int = 2048,
     hop_length: int = 512,
 ) -> np.ndarray:
-    """DSEE-style non-destructive Additive High-Band restoration.
+    """Phase-safe DSEE-style Additive High-Band restoration.
 
-    - Below crossover_hz: keeps 100% original dry audio (vocals, instruments, SFX untouched).
-    - Above crossover_hz: NEVER attenuates or erases sounds where |wet| <= |dry|.
-      Only blends in positive harmonic energy reconstructed by AI where |wet| > |dry|.
+    - Below crossover_hz - bw: keeps original dry audio untouched.
+    - Above crossover_hz - bw: target magnitude is |D| + mask * max(|W| - |D|, 0),
+      so existing dry energy is NEVER attenuated even if Wet is anti-phase to Dry.
+    - Uses Dry phase where Dry has meaningful energy, smoothly rotating on the unit
+      circle to Wet phase only in brick-wall cutoff bins where Dry is near zero.
     """
     min_len = min(dry.shape[-1], wet.shape[-1])
-    dry = np.asarray(dry[..., :min_len], dtype=np.float32)
-    wet = np.asarray(wet[..., :min_len], dtype=np.float32)
+    dry = np.nan_to_num(np.asarray(dry[..., :min_len], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    wet = np.nan_to_num(np.asarray(wet[..., :min_len], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     freqs, _, d_spec = stft(
         dry,
@@ -259,12 +261,40 @@ def additive_high_band(
         t = (freqs[trans] - f_low) / (f_high - f_low)
         hi_mask[trans] = (0.5 * (1.0 - np.cos(np.pi * t))).astype(np.float32)
 
-    d_mag = np.abs(d_spec)
-    w_mag = np.abs(w_spec)
-    excess_ratio = np.clip(1.0 - d_mag / (w_mag + 1e-8), 0.0, 1.0).astype(np.float32)
+    eps = np.float32(1e-8)
+    y_spec = d_spec.copy()
+    hi_rows = np.flatnonzero(hi_mask > 0.0)
+    if hi_rows.size > 0:
+        d_hi = d_spec[:, hi_rows, :]
+        w_hi = w_spec[:, hi_rows, :]
+        m_hi = hi_mask[None, hi_rows, None]
 
-    alpha = hi_mask[None, :, None] * excess_ratio
-    y_spec = d_spec + alpha * (w_spec - d_spec)
+        d_mag = np.abs(d_hi).astype(np.float32)
+        w_mag = np.abs(w_hi).astype(np.float32)
+
+        # Strictly non-decreasing magnitude target: |Y| >= |D| regardless of Dry/Wet phase difference
+        excess_mag = np.maximum(w_mag - d_mag, 0.0)
+        active = excess_mag > 0.0
+        if np.any(active):
+            target_mag = d_mag + m_hi * excess_mag
+            # Fast path (95%+ of bins): keep exact Dry phase via real scalar scaling
+            scale = np.where(active, target_mag / np.maximum(d_mag, eps), np.float32(1.0))
+            out_hi = d_hi * scale
+
+            # Cutoff / very-low-Dry bins (r < 0.08): smooth unit-circle rotation to Wet phase
+            ratio = d_mag / (w_mag + eps)
+            rot_mask = active & (ratio < 0.08)
+            if np.any(rot_mask):
+                t_dry = np.clip((ratio[rot_mask] - 0.02) / 0.06, 0.0, 1.0).astype(np.float32)
+                w_dry_phase = t_dry * t_dry * (3.0 - 2.0 * t_dry)
+                m_rot = np.broadcast_to(m_hi, d_hi.shape)[rot_mask]
+                d_ang = np.angle(d_hi[rot_mask]).astype(np.float32)
+                w_ang = np.angle(w_hi[rot_mask]).astype(np.float32)
+                delta = np.arctan2(np.sin(w_ang - d_ang), np.cos(w_ang - d_ang)).astype(np.float32)
+                out_ang = d_ang + (1.0 - w_dry_phase) * m_rot * delta
+                out_hi[rot_mask] = target_mag[rot_mask] * (np.cos(out_ang) + 1j * np.sin(out_ang))
+
+            y_spec[:, hi_rows, :] = out_hi
 
     _, out = istft(
         y_spec,
@@ -276,7 +306,7 @@ def additive_high_band(
         freq_axis=-2,
         time_axis=-1,
     )
-    out = np.ascontiguousarray(out[..., :min_len], dtype=np.float32)
+    out = np.nan_to_num(np.ascontiguousarray(out[..., :min_len], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     wet_mix = float(np.clip(wet_mix, 0.0, 1.0))
     if wet_mix < 1.0:

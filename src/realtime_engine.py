@@ -6,16 +6,14 @@ import gc
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import torch
 
 from src.apollo_runner import (
     APOLLO_SAMPLE_RATE,
-    OFFICIAL_REPO_ID,
-    _safe_fp16_istft,
+    ApolloFP16Adapter,
     load_apollo_model,
 )
 from src.audio_io import additive_high_band, blend_with_low_crossover, resample_audio
@@ -40,7 +38,6 @@ class StreamingPreset:
 
     @property
     def algorithmic_latency_sec(self) -> float:
-        # Must accumulate hop + overlap + pad_right before emitting the hop
         return self.hop_sec + self.overlap_sec + self.pad_right_sec
 
 
@@ -51,8 +48,8 @@ PRESETS = {
         overlap_sec=0.25,
         pad_left_sec=0.75,
         pad_right_sec=0.50,
-        prebuffer_sec=0.35,
-        description="音質重視（推奨）：広い前後コンテキストで繋ぎ目ノイズ極小・遅延約2.1秒",
+        prebuffer_sec=0.45,
+        description="音質重視（推奨）：広い前後コンテキストで繋ぎ目ノイズ極小・遅延約2.2秒",
     ),
     "ultra_quality": StreamingPreset(
         name="ultra_quality",
@@ -60,8 +57,8 @@ PRESETS = {
         overlap_sec=0.40,
         pad_left_sec=1.00,
         pad_right_sec=0.60,
-        prebuffer_sec=0.45,
-        description="最高音質：長チャンク＋最大コンテキスト・遅延約3.0秒",
+        prebuffer_sec=0.55,
+        description="最高音質：長チャンク＋最大コンテキスト・遅延約3.1秒",
     ),
     "balanced": StreamingPreset(
         name="balanced",
@@ -69,8 +66,8 @@ PRESETS = {
         overlap_sec=0.20,
         pad_left_sec=0.50,
         pad_right_sec=0.35,
-        prebuffer_sec=0.25,
-        description="バランス：音質と遅延の両立・遅延約1.6秒",
+        prebuffer_sec=0.35,
+        description="バランス：音質と遅延の両立・遅延約1.7秒",
     ),
     "low_latency": StreamingPreset(
         name="low_latency",
@@ -78,8 +75,8 @@ PRESETS = {
         overlap_sec=0.15,
         pad_left_sec=0.35,
         pad_right_sec=0.25,
-        prebuffer_sec=0.20,
-        description="低遅延寄り：動画視聴時のズレ抑制・遅延約1.1秒",
+        prebuffer_sec=0.28,
+        description="低遅延寄り：動画視聴時のズレ抑制・遅延約1.2秒",
     ),
 }
 
@@ -88,6 +85,8 @@ PRESETS = {
 class EngineStats:
     chunks_processed: int = 0
     silent_chunks_skipped: int = 0
+    nonfinite_recoveries: int = 0
+    discontinuity_resyncs: int = 0
     last_infer_ms: float = 0.0
     avg_infer_ms: float = 0.0
     last_rtf: float = 0.0
@@ -96,8 +95,12 @@ class EngineStats:
 
 
 def soft_limit(audio: np.ndarray, threshold: float = 0.98) -> np.ndarray:
-    """Transparent soft limiter above threshold so hot masters never hard-clip DAC."""
-    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    """Transparent soft limiter above threshold with strict NaN/Inf sanitization."""
+    if audio.size == 0:
+        return audio
+    if not bool(np.isfinite(audio).all()):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(audio)))
     if peak <= threshold:
         return audio
     out = audio.copy()
@@ -120,6 +123,8 @@ class StereoRingBuffer:
         self._size = 0
         self._lock = threading.Lock()
         self.overflow_count = 0
+        self.overflow_frames = 0
+        self.discontinuity_seq = 0
 
     def available(self) -> int:
         with self._lock:
@@ -132,26 +137,31 @@ class StereoRingBuffer:
             self._size = 0
 
     def write(self, frames: np.ndarray) -> int:
-        """Append [N, C] float32 frames; drops oldest frames on overflow."""
+        """Append [N, C] float32 frames; drops oldest frames on overflow and records discontinuity."""
         data = np.asarray(frames, dtype=np.float32)
         n = data.shape[0]
         if n == 0:
             return 0
         with self._lock:
-            if n >= self.capacity:
+            if n > self.capacity:
+                dropped = self._size + (n - self.capacity)
                 data = data[-self.capacity :]
                 n = self.capacity
                 self._read_pos = 0
                 self._write_pos = 0
                 self._size = 0
                 self.overflow_count += 1
-
-            free = self.capacity - self._size
-            if n > free:
-                drop = n - free
-                self._read_pos = (self._read_pos + drop) % self.capacity
-                self._size -= drop
-                self.overflow_count += 1
+                self.overflow_frames += dropped
+                self.discontinuity_seq += 1
+            else:
+                free = self.capacity - self._size
+                if n > free:
+                    drop = n - free
+                    self._read_pos = (self._read_pos + drop) % self.capacity
+                    self._size -= drop
+                    self.overflow_count += 1
+                    self.overflow_frames += drop
+                    self.discontinuity_seq += 1
 
             first = min(n, self.capacity - self._write_pos)
             self._buf[self._write_pos : self._write_pos + first] = data[:first]
@@ -177,6 +187,21 @@ class StereoRingBuffer:
             self._size -= n_frames
             return out
 
+    def read_with_meta(self, n_frames: int) -> Tuple[Optional[np.ndarray], int]:
+        """Pop n_frames alongside current discontinuity_seq atomically."""
+        with self._lock:
+            if self._size < n_frames:
+                return None, self.discontinuity_seq
+            out = np.empty((n_frames, self.channels), dtype=np.float32)
+            first = min(n_frames, self.capacity - self._read_pos)
+            out[:first] = self._buf[self._read_pos : self._read_pos + first]
+            rem = n_frames - first
+            if rem > 0:
+                out[first:] = self._buf[:rem]
+            self._read_pos = (self._read_pos + n_frames) % self.capacity
+            self._size -= n_frames
+            return out, self.discontinuity_seq
+
 
 class PairedOutputRingBuffer:
     """Thread-safe FIFO storing time-aligned (dry, wet) stereo pairs for instant bypass."""
@@ -191,6 +216,7 @@ class PairedOutputRingBuffer:
         self._size = 0
         self._lock = threading.Lock()
         self.overflow_count = 0
+        self.overflow_frames = 0
         self.underrun_count = 0
 
     def available(self) -> int:
@@ -209,7 +235,8 @@ class PairedOutputRingBuffer:
         if n == 0:
             return 0
         with self._lock:
-            if n >= self.capacity:
+            if n > self.capacity:
+                dropped = self._size + (n - self.capacity)
                 dry = dry[-self.capacity :]
                 wet = wet[-self.capacity :]
                 n = self.capacity
@@ -217,13 +244,15 @@ class PairedOutputRingBuffer:
                 self._write_pos = 0
                 self._size = 0
                 self.overflow_count += 1
-
-            free = self.capacity - self._size
-            if n > free:
-                drop = n - free
-                self._read_pos = (self._read_pos + drop) % self.capacity
-                self._size -= drop
-                self.overflow_count += 1
+                self.overflow_frames += dropped
+            else:
+                free = self.capacity - self._size
+                if n > free:
+                    drop = n - free
+                    self._read_pos = (self._read_pos + drop) % self.capacity
+                    self._size -= drop
+                    self.overflow_count += 1
+                    self.overflow_frames += drop
 
             first = min(n, self.capacity - self._write_pos)
             self._dry[self._write_pos : self._write_pos + first] = dry[:first]
@@ -237,7 +266,7 @@ class PairedOutputRingBuffer:
             return n
 
     def read_pair(self, n_frames: int) -> Tuple[np.ndarray, np.ndarray, bool]:
-        """Read n_frames of (dry, wet). Returns (zeros, zeros, True) on underrun."""
+        """Read exactly n_frames of (dry, wet). Returns (zeros, zeros, True) on underrun."""
         with self._lock:
             if self._size < n_frames:
                 self.underrun_count += 1
@@ -256,8 +285,35 @@ class PairedOutputRingBuffer:
             self._size -= n_frames
             return dry_out, wet_out, False
 
+    def read_pair_into(self, dry_dst: np.ndarray, wet_dst: np.ndarray, n_frames: int) -> Tuple[int, bool]:
+        """Zero-allocation read into caller buffers.
+
+        If fewer than n_frames are available, drains whatever remains (for smooth fade-out),
+        increments underrun_count, and returns (frames_read, True).
+        """
+        with self._lock:
+            if self._size >= n_frames:
+                take = n_frames
+                underrun = False
+            else:
+                take = self._size
+                underrun = True
+                self.underrun_count += 1
+
+            if take > 0:
+                first = min(take, self.capacity - self._read_pos)
+                dry_dst[:first] = self._dry[self._read_pos : self._read_pos + first]
+                wet_dst[:first] = self._wet[self._read_pos : self._read_pos + first]
+                rem = take - first
+                if rem > 0:
+                    dry_dst[first:take] = self._dry[:rem]
+                    wet_dst[first:take] = self._wet[:rem]
+                self._read_pos = (self._read_pos + take) % self.capacity
+                self._size -= take
+            return take, underrun
+
     def trim_excess(self, max_frames: int) -> int:
-        """Drop oldest buffered audio if clock drift makes latency grow beyond max_frames."""
+        """Emergency cap: drop oldest buffered audio if latency grows beyond max_frames."""
         with self._lock:
             if self._size <= max_frames:
                 return 0
@@ -320,16 +376,30 @@ class StreamingApolloProcessor:
             self._fade_out = np.empty((1, 0), dtype=np.float32)
 
         self.model = None
+        self.adapter: Optional[ApolloFP16Adapter] = None
         self.stats = EngineStats()
         self._infer_ema_ms: float = 0.0
+        self._need_resync_fade = False
         self.reset_state()
+
+    @property
+    def effective_fp16(self) -> bool:
+        return bool(self.use_fp16 and self.device.type == "cuda")
 
     def reset_state(self) -> None:
         """Reset streaming history buffers (e.g., on startup or stream restart)."""
-        # Pre-seed with pad_left zeros so real input sample 0 starts right at pad_left
         self._history = np.zeros((self.channels, self.pad_left_samples), dtype=np.float32)
         self._overlap_tail_wet = np.zeros((self.channels, self.overlap_samples), dtype=np.float32)
         self._started = False
+        self._need_resync_fade = False
+
+    def handle_discontinuity(self) -> None:
+        """Reset sliding history & OLA tail after an input drop so disjoint audio is never stitched."""
+        self.stats.discontinuity_resyncs += 1
+        self._history = np.zeros((self.channels, self.pad_left_samples), dtype=np.float32)
+        self._overlap_tail_wet.fill(0.0)
+        self._started = False
+        self._need_resync_fade = True
 
     def load(self) -> float:
         if self.device.type == "cuda":
@@ -339,17 +409,16 @@ class StreamingApolloProcessor:
 
         t0 = time.perf_counter()
         self.model, self.model_meta = load_apollo_model(self.checkpoint, self.device)
+        self.adapter = ApolloFP16Adapter(self.model)
 
         # Warmup on exact streaming window size so first live chunk has zero JIT lag
         warm_samples_44k = int(round(self.preset.total_window_sec * APOLLO_SAMPLE_RATE))
         dummy = torch.zeros((1, self.channels, warm_samples_44k), dtype=torch.float32, device=self.device)
         with torch.inference_mode():
-            if self.use_fp16 and self.device.type == "cuda":
-                with _safe_fp16_istft(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                    _ = self.model(dummy)
-            else:
-                _ = self.model(dummy)
-        del dummy
+            out_w = self.adapter(dummy, use_fp16=self.effective_fp16)
+            if not bool(torch.isfinite(out_w).all()):
+                raise RuntimeError("Apollo warmup output contained NaN or Inf.")
+        del dummy, out_w
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
@@ -359,6 +428,7 @@ class StreamingApolloProcessor:
         return time.perf_counter() - t0
 
     def unload(self) -> None:
+        self.adapter = None
         self.model = None
         gc.collect()
         if self.device.type == "cuda":
@@ -370,26 +440,46 @@ class StreamingApolloProcessor:
         tensor_in = torch.from_numpy(np.ascontiguousarray(win_44k)).unsqueeze(0).to(self.device)
 
         with torch.inference_mode():
-            if self.use_fp16 and self.device.type == "cuda":
-                with _safe_fp16_istft(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                    out_tensor = self.model(tensor_in)
+            if self.adapter is not None:
+                out_tensor = self.adapter(tensor_in, use_fp16=self.effective_fp16)
             else:
                 out_tensor = self.model(tensor_in)
 
         out_44k = out_tensor.squeeze(0).float().cpu().numpy()
-        out_io = resample_audio(out_44k, APOLLO_SAMPLE_RATE, self.io_sr)
+        if not bool(np.isfinite(out_44k).all()):
+            self.stats.nonfinite_recoveries += 1
+            return window_io.copy()
 
+        out_io = resample_audio(out_44k, APOLLO_SAMPLE_RATE, self.io_sr)
         target_len = window_io.shape[-1]
         if out_io.shape[-1] > target_len:
             out_io = out_io[:, :target_len]
         elif out_io.shape[-1] < target_len:
             out_io = np.pad(out_io, ((0, 0), (0, target_len - out_io.shape[-1])))
+        if not bool(np.isfinite(out_io).all()):
+            self.stats.nonfinite_recoveries += 1
+            return window_io.copy()
         return np.ascontiguousarray(out_io, dtype=np.float32)
 
-    def push_and_process(self, new_frames_interleaved: np.ndarray) -> list[Tuple[np.ndarray, np.ndarray]]:
-        """Feed [N, C] frames at io_sr and return list of time-aligned (dry, wet) [hop, C] hops."""
+    def push_and_process(
+        self,
+        new_frames_interleaved: np.ndarray,
+        on_hop: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list[Tuple[np.ndarray, np.ndarray]]:
+        """Feed [N, C] frames at io_sr and emit time-aligned (dry, wet) [hop, C] hops.
+
+        If on_hop is provided, publishes each hop immediately as soon as it finishes so the
+        output ring never waits behind multiple queued hops. Checks cancel_event between hops.
+        """
         if self.model is None:
             raise RuntimeError("Call load() before push_and_process().")
+
+        if not bool(np.isfinite(new_frames_interleaved).all()):
+            self.stats.nonfinite_recoveries += 1
+            new_frames_interleaved = np.nan_to_num(
+                new_frames_interleaved, nan=0.0, posinf=0.0, neginf=0.0
+            )
 
         chunk_c_t = np.ascontiguousarray(new_frames_interleaved.T, dtype=np.float32)
         self._history = np.concatenate([self._history, chunk_c_t], axis=-1)
@@ -398,6 +488,9 @@ class StreamingApolloProcessor:
         valid_len = self.hop_samples + self.overlap_samples
 
         while self._history.shape[-1] >= self.total_win_samples:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+
             window = self._history[:, : self.total_win_samples]
             dry_valid = window[:, self.pad_left_samples : self.pad_left_samples + valid_len]
             dry_hop = window[:, self.pad_left_samples : self.pad_left_samples + self.hop_samples].copy()
@@ -406,7 +499,6 @@ class StreamingApolloProcessor:
             t0 = time.perf_counter()
 
             if peak < self.silence_threshold:
-                # Digital silence (e.g., YouTube paused): skip GPU inference to save power/heat
                 wet_valid = np.zeros_like(dry_valid)
                 self.stats.silent_chunks_skipped += 1
                 self.stats.is_silent = True
@@ -414,9 +506,13 @@ class StreamingApolloProcessor:
                 self.stats.is_silent = False
                 wet_window = self._run_apollo_window(window)
 
+                if not bool(np.isfinite(wet_window).all()):
+                    self.stats.nonfinite_recoveries += 1
+                    wet_window = window.copy()
+                    self._overlap_tail_wet.fill(0.0)
+
                 mode = self.restore_mode
                 xover = self.crossover_hz
-                # Use guard samples on each side when running STFT/FFT blending to prevent edge ripples
                 guard = min(2048, self.pad_left_samples, self.pad_right_samples)
                 g_start = self.pad_left_samples - guard
                 g_end = self.pad_left_samples + valid_len + guard
@@ -470,18 +566,25 @@ class StreamingApolloProcessor:
                 )
             self._started = True
 
+            if self._need_resync_fade:
+                self._need_resync_fade = False
+                flen = min(self.hop_samples, max(1, int(0.010 * self.io_sr)))
+                ramp = np.linspace(0.0, 1.0, flen, dtype=np.float32)[None, :]
+                wet_hop[:, :flen] *= ramp
+                dry_hop[:, :flen] *= ramp
+
             wet_hop = soft_limit(wet_hop, threshold=0.98)
 
-            # Advance sliding history by exactly one hop
             self._history = self._history[:, self.hop_samples :]
 
-            # Return interleaved [hop, C] pairs
-            emitted.append((np.ascontiguousarray(dry_hop.T), np.ascontiguousarray(wet_hop.T)))
+            pair = (np.ascontiguousarray(dry_hop.T), np.ascontiguousarray(wet_hop.T))
+            if on_hop is not None:
+                on_hop(pair[0], pair[1])
+            emitted.append(pair)
 
         return emitted
 
     def flush(self) -> list[Tuple[np.ndarray, np.ndarray]]:
         """Flush remaining audio in history (used for offline file streaming verification)."""
-        pad_needed = self.total_win_samples
-        zeros = np.zeros((pad_needed, self.channels), dtype=np.float32)
+        zeros = np.zeros((self.total_win_samples, self.channels), dtype=np.float32)
         return self.push_and_process(zeros)

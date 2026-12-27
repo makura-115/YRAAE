@@ -157,30 +157,72 @@ def _minimal_apollo_safe_globals() -> list:
     ]
 
 
+class ApolloFP16Adapter:
+    """Instance-scoped FP16 runner for Apollo without mutating global torch.complex / torch.istft.
+
+    Keeps STFT, band-split, complex assembly, and iSTFT (win=882, non-power-of-2) in FP32
+    while accelerating the heavy BN + 6-layer RoFormer/TCN backbone in CUDA FP16 autocast.
+    """
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self.model = model
+        self._hann_cache: dict[tuple[str, Optional[int]], torch.Tensor] = {}
+
+    def _get_hann(self, device: torch.device, win_len: int) -> torch.Tensor:
+        key = (device.type, device.index)
+        w = self._hann_cache.get(key)
+        if w is None or w.shape[0] != win_len:
+            w = torch.hann_window(win_len, device=device, dtype=torch.float32)
+            self._hann_cache[key] = w
+        return w
+
+    def __call__(self, x: torch.Tensor, use_fp16: bool = False) -> torch.Tensor:
+        if not (use_fp16 and x.device.type == "cuda"):
+            return self.model(x)
+
+        m = self.model
+        b_size, nch, nsample = x.shape
+
+        # 1. STFT + band split in FP32 (cuFFT requires FP32 for non-power-of-2 win=882)
+        subband_spec_norm, subband_power = m.spec_band_split(x.float())
+
+        # 2. Heavy neural backbone (BN + RoFormer/TCN + output heads) in CUDA FP16 autocast
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+            subband_feature = []
+            for i in range(m.nband):
+                concat_spec = torch.cat(
+                    [
+                        subband_spec_norm[i].real,
+                        subband_spec_norm[i].imag,
+                        torch.log(subband_power[:, i].unsqueeze(1)),
+                    ],
+                    dim=1,
+                )
+                subband_feature.append(m.BN[i](concat_spec))
+            subband_feature = torch.stack(subband_feature, dim=1)
+            feature = m.net(subband_feature)
+            est_ri = [
+                m.output[i](feature[:, i]).view(b_size * nch, 2, m.band_width[i], -1).float()
+                for i in range(m.nband)
+            ]
+
+        # 3. Complex assembly + iSTFT cleanly in FP32
+        est_spec = torch.cat([torch.complex(ri[:, 0], ri[:, 1]) for ri in est_ri], dim=1)
+        win = self._get_hann(x.device, m.win)
+        output = torch.istft(
+            est_spec,
+            n_fft=m.win,
+            hop_length=m.stride,
+            window=win,
+            length=nsample,
+        ).view(b_size, nch, -1)
+        return output
+
+
 @contextmanager
 def _safe_fp16_istft():
-    """Legacy helper retained temporarily until Phase 2 replaces it with ApolloFP16Adapter."""
-    orig_complex = torch.complex
-    orig_istft = torch.istft
-
-    def _complex_fp32(real, imag, *args, **kwargs):
-        if real.dtype in (torch.float16, torch.bfloat16):
-            real = real.float()
-            imag = imag.float()
-        return orig_complex(real, imag, *args, **kwargs)
-
-    def _istft_fp32(spec, *args, **kwargs):
-        if spec.is_complex() and spec.dtype != torch.complex64:
-            spec = spec.to(torch.complex64)
-        return orig_istft(spec, *args, **kwargs)
-
-    torch.complex = _complex_fp32
-    torch.istft = _istft_fp32
-    try:
-        yield
-    finally:
-        torch.complex = orig_complex
-        torch.istft = orig_istft
+    """No-op compatibility context manager (global torch.* monkey-patching has been removed)."""
+    yield
 
 
 def download_apollo_weights(
@@ -332,6 +374,7 @@ class ApolloRunner:
         else:
             self.device = torch.device(device)
         self.model = None
+        self.adapter: Optional[ApolloFP16Adapter] = None
         self.model_meta: dict = {}
         self.load_time_sec: float = 0.0
 
@@ -345,12 +388,14 @@ class ApolloRunner:
         self.model, self.model_meta = load_apollo_model(
             self.checkpoint, self.device, self.weights_dir
         )
+        self.adapter = ApolloFP16Adapter(self.model)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         self.load_time_sec = time.perf_counter() - t0
         return self.load_time_sec
 
     def unload(self) -> None:
+        self.adapter = None
         self.model = None
         gc.collect()
         if self.device.type == "cuda":
@@ -385,15 +430,17 @@ class ApolloRunner:
             chunk_pad_seconds,
         )
 
+        call_fn = (
+            (lambda inp: self.adapter(inp, use_fp16=True))
+            if (use_fp16 and self.device.type == "cuda" and self.adapter is not None)
+            else self.model
+        )
+
         if warmup and self.device.type == "cuda":
             warm_len = min(tensor_in.shape[-1], int(round(max(chunk_seconds, 0.5) * APOLLO_SAMPLE_RATE)))
             warm_in = tensor_in[..., :warm_len].to(self.device)
             with torch.inference_mode():
-                if use_fp16:
-                    with _safe_fp16_istft(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                        _ = self.model(warm_in)
-                else:
-                    _ = self.model(warm_in)
+                _ = call_fn(warm_in)
             del warm_in
             torch.cuda.synchronize(self.device)
 
@@ -403,27 +450,15 @@ class ApolloRunner:
 
         t0 = time.perf_counter()
         with torch.inference_mode():
-            if use_fp16 and self.device.type == "cuda":
-                with _safe_fp16_istft(), torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                    out_tensor = run_model(
-                        self.model,
-                        tensor_in,
-                        self.device,
-                        chunk_samples=chunk_samples,
-                        overlap_samples=overlap_samples,
-                        chunk_batch_size=chunk_batch_size,
-                        chunk_pad_samples=chunk_pad_samples,
-                    )
-            else:
-                out_tensor = run_model(
-                    self.model,
-                    tensor_in,
-                    self.device,
-                    chunk_samples=chunk_samples,
-                    overlap_samples=overlap_samples,
-                    chunk_batch_size=chunk_batch_size,
-                    chunk_pad_samples=chunk_pad_samples,
-                )
+            out_tensor = run_model(
+                call_fn,
+                tensor_in,
+                self.device,
+                chunk_samples=chunk_samples,
+                overlap_samples=overlap_samples,
+                chunk_batch_size=chunk_batch_size,
+                chunk_pad_samples=chunk_pad_samples,
+            )
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         infer_time = time.perf_counter() - t0

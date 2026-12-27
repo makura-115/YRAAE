@@ -462,6 +462,33 @@ class EngineStartWorker(QThread):
                     processor.unload()
 
 
+class EngineStopWorker(QThread):
+    """Stops router and unloads model off the UI thread so Stop button never freezes the GUI."""
+
+    stopped = Signal(bool, object, object)  # (success, router_if_still_alive, processor_if_not_unloaded)
+
+    def __init__(
+        self,
+        router: Optional[RealtimeAudioRouter],
+        processor: Optional[StreamingApolloProcessor],
+    ) -> None:
+        super().__init__()
+        self._router = router
+        self._processor = processor
+
+    def run(self) -> None:
+        if self._router is not None:
+            ok = self._router.stop()
+            if not ok:
+                self.stopped.emit(False, self._router, self._processor)
+                return
+            self._router = None
+        if self._processor is not None:
+            self._processor.unload()
+            self._processor = None
+        self.stopped.emit(True, None, None)
+
+
 class DualSpectrumWidget(QWidget):
     """Real-time Dual-Trace FFT Spectrum Analyzer (DRY amber vs WET cyan/green + XOVER cursor)."""
 
@@ -486,7 +513,10 @@ class DualSpectrumWidget(QWidget):
     def _compute_binned_db(self, samples: np.ndarray) -> np.ndarray:
         if len(samples) < self.n_fft:
             return np.full(self.n_bins, -96.0, dtype=np.float32)
-        seg = samples[-self.n_fft :] * self.window
+        seg_raw = samples[-self.n_fft :]
+        if not np.isfinite(seg_raw).all():
+            seg_raw = np.nan_to_num(seg_raw, nan=0.0, posinf=0.0, neginf=0.0)
+        seg = seg_raw * self.window
         mag = np.abs(np.fft.rfft(seg)) / (self.n_fft * 0.25)
         db = 20.0 * np.log10(mag + 1e-6)
         binned = np.empty(self.n_bins, dtype=np.float32)
@@ -629,6 +659,10 @@ class SegmentedMeterWidget(QWidget):
         self.setFixedHeight(32)
 
     def set_levels(self, db_l: float, db_r: float) -> None:
+        if not math.isfinite(db_l):
+            db_l = -99.0
+        if not math.isfinite(db_r):
+            db_r = -99.0
         self.db_l = 0.6 * db_l + 0.4 * self.db_l if db_l > self.db_l else 0.25 * db_l + 0.75 * self.db_l
         self.db_r = 0.6 * db_r + 0.4 * self.db_r if db_r > self.db_r else 0.25 * db_r + 0.75 * self.db_r
         self.update()
@@ -757,11 +791,15 @@ class ApolloConsoleWindow(QMainWindow):
         self.processor: Optional[StreamingApolloProcessor] = None
         self.router: Optional[RealtimeAudioRouter] = None
         self.start_worker: Optional[EngineStartWorker] = None
+        self.stop_worker: Optional[EngineStopWorker] = None
+        self._pending_restart: bool = False
+        self._pending_error_msg: Optional[str] = None
         self._start_gen: int = 0
         self._start_cancel: Optional[threading.Event] = None
         self._closing: bool = False
         self._deferred_close_ready: bool = False
         self._close_hooked: bool = False
+        self._stop_close_hooked: bool = False
         self._restoring: bool = True
         self._config_dirty: bool = False
         self._live_lock = threading.Lock()
@@ -1108,7 +1146,7 @@ class ApolloConsoleWindow(QMainWindow):
         self.btn_stop = QPushButton("[ ■ STOP ]")
         self.btn_stop.setObjectName("StopBtn")
         self.btn_stop.setCursor(Qt.PointingHandCursor)
-        self.btn_stop.clicked.connect(self.stop_engine)
+        self.btn_stop.clicked.connect(self.stop_engine_async)
         self.btn_stop.setEnabled(False)
 
         ctl_row.addWidget(self.btn_start)
@@ -1514,6 +1552,10 @@ class ApolloConsoleWindow(QMainWindow):
     def start_engine(self) -> None:
         if self.is_loading or self._closing:
             return
+        if self.stop_worker is not None and self.stop_worker.isRunning():
+            self._pending_restart = True
+            self.lbl_telemetry.setText("Stopping previous engine before restarting...")
+            return
         in_dev = self.cmb_in.currentData()
         out_dev = self.cmb_out.currentData()
         if not isinstance(in_dev, AudioDeviceInfo) or not isinstance(out_dev, AudioDeviceInfo):
@@ -1531,10 +1573,14 @@ class ApolloConsoleWindow(QMainWindow):
             )
             return
 
-        if not self.stop_engine():
-            self.lbl_telemetry.setText("WARN: 前回ワーカーの停止完了を待機中です。数秒後に再試行してください。")
+        if self.router is not None or self.processor is not None:
+            self._pending_restart = True
+            self.stop_engine_async()
             return
 
+        self._launch_start_worker(in_dev, out_dev)
+
+    def _launch_start_worker(self, in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> None:
         self._collect_and_save_config()
         self._sync_live_snapshot()
 
@@ -1565,6 +1611,74 @@ class ApolloConsoleWindow(QMainWindow):
         worker.failed.connect(self._on_engine_failed)
         self.start_worker = worker
         worker.start()
+
+    def stop_engine_async(self, error_msg: Optional[str] = None) -> None:
+        """Non-blocking stop invoked by Stop button, restart, or runtime error."""
+        if self.stop_worker is not None and self.stop_worker.isRunning():
+            if error_msg:
+                self._pending_error_msg = error_msg
+            return
+        if self.router is None and self.processor is None:
+            if error_msg:
+                self._on_engine_failed(self._start_gen, error_msg)
+            return
+
+        self._pending_error_msg = error_msg
+        router = self.router
+        processor = self.processor
+        self.router = None
+        self.processor = None
+
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        self.lbl_status_dot.setText("◐ STOPPING")
+        self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+        self.lbl_telemetry.setText("Stopping audio streams & releasing GPU memory...")
+        self.spectrum.clear_trace()
+        self.meter_in.set_levels(-99.0, -99.0)
+        self.meter_out.set_levels(-99.0, -99.0)
+
+        worker = EngineStopWorker(router, processor)
+        worker.stopped.connect(self._on_engine_stopped)
+        self.stop_worker = worker
+        worker.start()
+
+    def _on_engine_stopped(self, success: bool, router, processor) -> None:
+        self.stop_worker = None
+        if not success:
+            self.router = router
+            self.processor = processor
+            self._pending_restart = False
+            self.btn_start.setEnabled(True)
+            self.btn_stop.setEnabled(True)
+            self.lbl_status_dot.setText("◐ STOPPING")
+            self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+            self.lbl_telemetry.setText("WARN: 推論ワーカーの停止完了を待機中です。数秒後に STOP を再試行してください。")
+            return
+
+        err_msg = self._pending_error_msg
+        self._pending_error_msg = None
+        want_restart = self._pending_restart
+        self._pending_restart = False
+
+        if self._closing:
+            return
+
+        if err_msg:
+            self._on_engine_failed(self._start_gen, err_msg)
+            return
+
+        if want_restart:
+            self.start_engine()
+            return
+
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.lbl_status_dot.setText("○ STOPPED")
+        self.lbl_status_dot.setStyleSheet(f"color: {TEXT_MUTED}; font-weight: bold;")
+        self.lbl_telemetry.setText(
+            "YRAAE // STOPPED  |  PROC: --ms (RTF --)  |  BUF: 0.00s  |  VRAM: --MB  |  XRUN: 0"
+        )
 
     def _on_engine_started(self, gen: int, processor, router, load_sec: float) -> None:
         if self._closing or gen != self._start_gen:
@@ -1686,9 +1800,17 @@ class ApolloConsoleWindow(QMainWindow):
             return
 
         if self.router.worker_error is not None:
-            err = f"{type(self.router.worker_error).__name__}: {self.router.worker_error}"
-            self.stop_engine()
-            self._on_engine_failed(self._start_gen, err)
+            err = f"Worker: {type(self.router.worker_error).__name__}: {self.router.worker_error}"
+            self.stop_engine_async(error_msg=err)
+            return
+
+        if self.router.callback_error is not None:
+            err = f"Audio Callback: {type(self.router.callback_error).__name__}: {self.router.callback_error}"
+            self.stop_engine_async(error_msg=err)
+            return
+
+        if self.router.stream_unexpected_stop:
+            self.stop_engine_async(error_msg="オーディオストリームが予期せず停止しました（DAC切断等）")
             return
 
         st = self.processor.stats
@@ -1702,40 +1824,48 @@ class ApolloConsoleWindow(QMainWindow):
             rm_tag = "FULL   "
 
         dsp_tag = "DSP:ON " if self.dsp_chain.params.enabled else "DSP:OFF"
-        gpu_txt = "IDLE(無音)" if st.is_silent else f"{st.avg_infer_ms:4.0f}ms (RTF {st.last_rtf:.2f})"
+        proc_txt = "IDLE(無音)" if st.is_silent else f"{st.avg_infer_ms:4.0f}ms (RTF {st.last_rtf:.2f})"
+        total_xrun = (
+            self.router.out_ring.underrun_count
+            + self.router.host_input_overflows
+            + self.router.host_output_underflows
+        )
         self.lbl_telemetry.setText(
             f"[{mode_tag:<10}] [{rm_tag}] [{dsp_tag}]  "
-            f"GPU:{gpu_txt:<18} | BUF:{self.router.buffered_output_sec:4.2f}s | "
-            f"VRAM:{st.peak_vram_mb:4.0f}MB | XRUN:{self.router.out_ring.underrun_count}"
+            f"PROC:{proc_txt:<18} | BUF:{self.router.buffered_output_sec:4.2f}s | "
+            f"VRAM:{st.peak_vram_mb:4.0f}MB | XRUN:{total_xrun}"
         )
 
-        self.meter_in.set_levels(*self.router.input_lr_db)
-        self.meter_out.set_levels(*self.router.output_lr_db)
+        in_lr, out_lr, dry_buf, mix_buf = self.router.get_ui_telemetry_snapshot()
+        self.meter_in.set_levels(*in_lr)
+        self.meter_out.set_levels(*out_lr)
 
-        dry_buf, wet_buf = self.router.get_spectrum_snapshot()
         self.spectrum.update_samples(
             dry=dry_buf,
-            wet=wet_buf,
+            wet=mix_buf,
             crossover_hz=self.processor.crossover_hz,
             show_crossover=(rm != "full"),
             bypass=self.router.bypass,
         )
 
     def _finish_deferred_close(self) -> None:
+        start_busy = self.start_worker is not None and self.start_worker.isRunning()
+        stop_busy = self.stop_worker is not None and self.stop_worker.isRunning()
+        if start_busy or stop_busy:
+            return
         self._deferred_close_ready = True
         self.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing = True
+        self._pending_restart = False
         self._auto_start_timer.stop()
         self.ui_timer.stop()
         self._flush_config_save()
 
-        if (
-            not self._deferred_close_ready
-            and self.start_worker is not None
-            and self.start_worker.isRunning()
-        ):
+        start_busy = self.start_worker is not None and self.start_worker.isRunning()
+        stop_busy = self.stop_worker is not None and self.stop_worker.isRunning()
+        if not self._deferred_close_ready and (start_busy or stop_busy):
             if self._start_cancel is not None:
                 self._start_cancel.set()
             self._start_gen += 1
@@ -1743,10 +1873,13 @@ class ApolloConsoleWindow(QMainWindow):
             self.btn_stop.setEnabled(False)
             self.lbl_status_dot.setText("◐ CLOSING")
             self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
-            self.lbl_telemetry.setText("Waiting for model loader to cancel cleanly before exit...")
-            if not self._close_hooked:
+            self.lbl_telemetry.setText("Waiting for background worker to finish cleanly before exit...")
+            if start_busy and not self._close_hooked:
                 self._close_hooked = True
                 self.start_worker.finished.connect(self._finish_deferred_close)
+            if stop_busy and not self._stop_close_hooked:
+                self._stop_close_hooked = True
+                self.stop_worker.finished.connect(self._finish_deferred_close)
             event.ignore()
             return
 
