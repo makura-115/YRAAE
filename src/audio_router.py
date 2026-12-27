@@ -68,20 +68,83 @@ def get_wasapi_devices() -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo]]:
     return inputs, outputs
 
 
-def resolve_device(spec: Optional[str], is_input: bool) -> AudioDeviceInfo:
-    """Resolve device by index, substring match, or smart default (CABLE Output / default DAC)."""
+def is_virtual_cable_input(dev: AudioDeviceInfo) -> bool:
+    name_up = dev.name.upper()
+    return "CABLE OUTPUT" in name_up or "VB-AUDIO" in name_up or "VIRTUAL CABLE" in name_up
+
+
+def is_virtual_cable_output(dev: AudioDeviceInfo) -> bool:
+    name_up = dev.name.upper()
+    return "CABLE INPUT" in name_up or "CABLE IN " in name_up or "VB-AUDIO" in name_up
+
+
+def is_self_loop_route(in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> bool:
+    """Detect virtual-cable feedback loop (e.g. CABLE Output -> CABLE Input)."""
+    return is_virtual_cable_input(in_dev) and is_virtual_cable_output(out_dev)
+
+
+def check_audio_device_format(
+    in_dev: AudioDeviceInfo,
+    out_dev: AudioDeviceInfo,
+    sr: int,
+    channels: int = 2,
+) -> None:
+    """Validate that input and output devices support the requested stereo float32 rate."""
+    if is_self_loop_route(in_dev, out_dev):
+        raise ValueError(
+            f"Virtual cable feedback loop detected: '{in_dev.name}' -> '{out_dev.name}'. "
+            "Select a physical DAC/speakers as output."
+        )
+    check_in = getattr(sd, "check_input_settings", None)
+    if callable(check_in):
+        try:
+            check_in(device=in_dev.index, channels=channels, dtype="float32", samplerate=sr)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Input device [{in_dev.index}] '{in_dev.name}' does not support "
+                f"{sr} Hz / {channels}ch float32: {exc}"
+            ) from exc
+    check_out = getattr(sd, "check_output_settings", None)
+    if callable(check_out):
+        try:
+            check_out(device=out_dev.index, channels=channels, dtype="float32", samplerate=sr)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Output device [{out_dev.index}] '{out_dev.name}' does not support "
+                f"{sr} Hz / {channels}ch float32: {exc}"
+            ) from exc
+
+
+def resolve_device(
+    spec: Optional[str],
+    is_input: bool,
+    allow_fallback_input: bool = False,
+) -> AudioDeviceInfo:
+    """Resolve WASAPI device by exact index, unique substring, or safe default."""
     inputs, outputs = get_wasapi_devices()
     pool = inputs if is_input else outputs
+    kind = "input" if is_input else "output"
     if not pool:
-        raise RuntimeError(f"No stereo WASAPI {'input' if is_input else 'output'} devices found.")
+        raise RuntimeError(f"No stereo WASAPI {kind} devices found.")
 
     if spec is None:
         if is_input:
-            # Prefer VB-Cable / Virtual Cable automatically for input
-            for d in pool:
-                name_up = d.name.upper()
-                if "CABLE OUTPUT" in name_up or "VB-AUDIO" in name_up or "VIRTUAL" in name_up:
-                    return d
+            vb_matches = [d for d in pool if is_virtual_cable_input(d)]
+            if len(vb_matches) == 1:
+                return vb_matches[0]
+            if len(vb_matches) > 1:
+                available = "\n".join(f"  [{d.index}] {d.name} ({d.default_samplerate} Hz)" for d in vb_matches)
+                raise ValueError(
+                    "Multiple virtual cable input devices found; specify --input-device explicitly:\n"
+                    + available
+                )
+            if not allow_fallback_input:
+                available = "\n".join(f"  [{d.index}] {d.name} ({d.default_samplerate} Hz)" for d in pool)
+                raise ValueError(
+                    "VB-Cable ('CABLE Output') was not detected. Refusing to auto-capture a microphone.\n"
+                    "Install VB-Cable or pass --input-device explicitly. Available inputs:\n"
+                    + available
+                )
             for d in pool:
                 if d.is_default_input:
                     return d
@@ -92,26 +155,32 @@ def resolve_device(spec: Optional[str], is_input: bool) -> AudioDeviceInfo:
                     return d
             return pool[0]
 
-    # Try exact integer device index first
-    try:
-        target_idx = int(spec)
+    spec_str = str(spec).strip()
+    # Strict integer device index: do NOT fall through to substring match if ID does not exist
+    if spec_str.isdigit():
+        target_idx = int(spec_str)
         for d in pool:
             if d.index == target_idx:
                 return d
-    except ValueError:
-        pass
+        available = "\n".join(f"  [{d.index}] {d.name} ({d.default_samplerate} Hz)" for d in pool)
+        raise ValueError(f"WASAPI {kind} device index [{target_idx}] not found. Available:\n{available}")
 
-    # Substring match (case-insensitive)
-    needle = spec.lower()
+    needle = spec_str.lower()
+    exact_matches = [d for d in pool if d.name.lower() == needle]
+    if len(exact_matches) == 1:
+        return exact_matches[0]
+
     matches = [d for d in pool if needle in d.name.lower()]
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        return matches[0]
+        listed = "\n".join(f"  [{d.index}] {d.name} ({d.default_samplerate} Hz)" for d in matches)
+        raise ValueError(
+            f"Ambiguous WASAPI {kind} device '{spec_str}' matched multiple devices; specify index:\n{listed}"
+        )
 
-    kind = "input" if is_input else "output"
     available = "\n".join(f"  [{d.index}] {d.name} ({d.default_samplerate} Hz)" for d in pool)
-    raise ValueError(f"Could not find WASAPI {kind} device matching '{spec}'. Available:\n{available}")
+    raise ValueError(f"Could not find WASAPI {kind} device matching '{spec_str}'. Available:\n{available}")
 
 
 class RealtimeAudioRouter:
@@ -126,6 +195,7 @@ class RealtimeAudioRouter:
         wet_mix: float = 1.0,
         bypass: bool = False,
         output_volume: float = 1.0,
+        muted: bool = False,
         dsp_chain: Optional[DSPFinishChain] = None,
     ) -> None:
         self.processor = processor
@@ -140,11 +210,13 @@ class RealtimeAudioRouter:
         self.bypass = bool(bypass)
         self.wet_mix = float(np.clip(wet_mix, 0.0, 1.0))
         self.output_volume = float(np.clip(output_volume, 0.0, 1.0))
-        self.muted = False
+        self.muted = bool(muted)
         self._current_mix = 0.0 if self.bypass else self.wet_mix
-        self._current_gain = self._volume_to_gain(self.output_volume, self.muted)
+        # Always start gain from 0.0: guarantees sample 0 is silent if muted, and fades in cleanly if unmuted
+        self._current_gain = 0.0
         self._mix_ramp_step = 1.0 / max(1, int(0.020 * self.sr))  # 20 ms click-free crossfade
         self._gain_ramp_step = 1.0 / max(1, int(0.015 * self.sr))  # 15 ms click-free volume ramp
+        self._stopping_pending = False
 
         # Buffers sized generously for quality-first streaming
         in_cap = int(round((processor.preset.total_window_sec + 3.0) * self.sr))
@@ -322,51 +394,82 @@ class RealtimeAudioRouter:
             self._stop_event.set()
 
     def start(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            raise RuntimeError("Router is already running or waiting for previous worker to stop.")
+
         self.processor.reset_state()
         if self.dsp_chain is not None:
             self.dsp_chain.reset_state()
         self.in_ring.clear()
         self.out_ring.clear()
         self._playback_primed = False
+        self._current_mix = 0.0 if self.bypass else float(np.clip(self.wet_mix, 0.0, 1.0))
+        self._current_gain = 0.0
         self._stop_event.clear()
+        self._stopping_pending = False
         self.worker_error = None
 
-        self._worker_thread = threading.Thread(target=self._gpu_worker, name="ApolloGPUWorker", daemon=True)
-        self._worker_thread.start()
+        try:
+            self._in_stream = sd.InputStream(
+                device=self.input_device.index,
+                samplerate=self.sr,
+                channels=self.channels,
+                dtype="float32",
+                blocksize=self.blocksize,
+                callback=self._input_callback,
+            )
+            self._out_stream = sd.OutputStream(
+                device=self.output_device.index,
+                samplerate=self.sr,
+                channels=self.channels,
+                dtype="float32",
+                blocksize=self.blocksize,
+                callback=self._output_callback,
+            )
+            self._worker_thread = threading.Thread(
+                target=self._gpu_worker, name="ApolloGPUWorker", daemon=True
+            )
+            self._worker_thread.start()
+            self._in_stream.start()
+            self._out_stream.start()
+        except BaseException:
+            # Stage-wise rollback so no orphaned stream or worker thread ever leaks
+            self.stop()
+            raise
 
-        self._in_stream = sd.InputStream(
-            device=self.input_device.index,
-            samplerate=self.sr,
-            channels=self.channels,
-            dtype="float32",
-            blocksize=self.blocksize,
-            callback=self._input_callback,
-        )
-        self._out_stream = sd.OutputStream(
-            device=self.output_device.index,
-            samplerate=self.sr,
-            channels=self.channels,
-            dtype="float32",
-            blocksize=self.blocksize,
-            callback=self._output_callback,
-        )
-        self._in_stream.start()
-        self._out_stream.start()
-
-    def stop(self) -> None:
+    def stop(self, timeout: float = 3.0) -> bool:
+        """Stop streams and worker idempotently. Returns True if worker fully exited."""
         self._stop_event.set()
-        for stream in (self._in_stream, self._out_stream):
+        for attr in ("_out_stream", "_in_stream"):
+            stream = getattr(self, attr, None)
             if stream is not None:
                 try:
-                    stream.stop()
-                    stream.close()
-                except Exception:  # noqa: BLE001
-                    pass
-        self._in_stream = None
-        self._out_stream = None
-        if self._worker_thread is not None:
-            self._worker_thread.join(timeout=3.0)
+                    try:
+                        stream.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    setattr(self, attr, None)
+
+        worker = self._worker_thread
+        if worker is not None:
+            if worker.is_alive():
+                worker.join(timeout=timeout)
+            if worker.is_alive():
+                # Keep ownership handle intact so caller knows thread has not exited yet
+                self._stopping_pending = True
+                return False
             self._worker_thread = None
+            self._stopping_pending = False
+        return True
+
+    @property
+    def is_worker_alive(self) -> bool:
+        return self._worker_thread is not None and self._worker_thread.is_alive()
 
     @property
     def buffered_output_sec(self) -> float:

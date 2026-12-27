@@ -278,7 +278,7 @@ class StreamingApolloProcessor:
         use_fp16: bool = True,
         restore_mode: str = "additive",
         crossover_hz: Optional[float] = 12000.0,
-        checkpoint: str = "universal",
+        checkpoint: str = "official",
         device: str = "auto",
         silence_threshold: float = 1e-5,
     ) -> None:

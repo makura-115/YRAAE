@@ -1,14 +1,17 @@
-"""Apollo (JusperLee/Apollo) inference runner with chunked overlap-add & benchmarking."""
+"""Apollo (JusperLee/Apollo) inference runner with integrity verification & benchmarking."""
 
 from __future__ import annotations
 
 import gc
+import hashlib
+import subprocess
 import sys
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -21,11 +24,18 @@ APOLLO_REPO_DIR = PROJECT_ROOT / "third_party" / "Apollo"
 DEFAULT_WEIGHTS_DIR = PROJECT_ROOT / "weights" / "apollo"
 
 APOLLO_SAMPLE_RATE = 44_100
+APOLLO_UPSTREAM_COMMIT = "e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6"
+
 OFFICIAL_REPO_ID = "JusperLee/Apollo"
 OFFICIAL_FILENAME = "pytorch_model.bin"
+OFFICIAL_REVISION = "c68bd80fdd9c0d93d2f4a833cb154624f660a561"
+OFFICIAL_SHA256 = "99d9af7f1ff20e63c393035513a655392818d66b4d7fc23d658175c1f15e8d76"
+
 UNIVERSAL_REPO_ID = "Sucial/MSST-WebUI"
 UNIVERSAL_REPO_FILENAME = "All_Models/single_stem_models/apollo_model_uni.ckpt"
 UNIVERSAL_LOCAL_FILENAME = "apollo_model_uni.ckpt"
+UNIVERSAL_REVISION = "90b617b15bd0dc0b784f3d361faca1b51173fe44"
+UNIVERSAL_SHA256 = "11433256eca90143d32f1108d156ac756fd0201fbc69e5f736def4062fb52186"
 
 
 @dataclass
@@ -45,15 +55,111 @@ class RunMetrics:
     extra: dict
 
 
+def compute_sha256(file_path: Path) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(file_path: Path, expected_sha256: str, label: str) -> None:
+    actual = compute_sha256(file_path)
+    expected = expected_sha256.lower()
+    if actual != expected:
+        raise RuntimeError(
+            f"SHA-256 verification failed for {label} ({file_path}).\n"
+            f"  Expected: {expected}\n"
+            f"  Actual  : {actual}\n"
+            "Refusing to load an unverified or corrupted checkpoint."
+        )
+
+
+def verify_upstream_apollo_repo(repo_dir: Path = APOLLO_REPO_DIR) -> None:
+    """Verify third_party/Apollo matches the pinned upstream commit with no untrusted edits."""
+    if not (repo_dir / "look2hear" / "models" / "apollo.py").is_file():
+        raise FileNotFoundError(
+            f"Upstream Apollo repository not found at {repo_dir}. Please run setup.bat first."
+        )
+    if not (repo_dir / ".git").exists():
+        raise RuntimeError(
+            f"Upstream Apollo directory ({repo_dir}) has no .git metadata to verify commit integrity."
+        )
+
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        ).strip().lower()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Failed to verify upstream Apollo git commit: {exc}") from exc
+
+    if head != APOLLO_UPSTREAM_COMMIT:
+        raise RuntimeError(
+            f"Upstream Apollo commit mismatch in {repo_dir}.\n"
+            f"  Expected: {APOLLO_UPSTREAM_COMMIT}\n"
+            f"  Actual  : {head}\n"
+            "Run setup.bat or reset third_party/Apollo to the pinned commit."
+        )
+
+    try:
+        status = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        ).strip()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Failed to verify upstream Apollo working tree: {exc}") from exc
+
+    if status:
+        raise RuntimeError(
+            f"Upstream Apollo directory ({repo_dir}) contains modified or untracked files:\n"
+            f"{status}\n"
+            "Refusing to import unverified third-party code."
+        )
+
+
 def _ensure_apollo_on_path() -> None:
+    verify_upstream_apollo_repo(APOLLO_REPO_DIR)
     repo_str = str(APOLLO_REPO_DIR)
     if repo_str not in sys.path:
         sys.path.insert(0, repo_str)
 
 
+def _minimal_apollo_safe_globals() -> list:
+    """Return the minimal allowlist required to load Apollo checkpoints with weights_only=True."""
+    from omegaconf import DictConfig, ListConfig  # noqa: PLC0415
+    from omegaconf.base import ContainerMetadata, Metadata  # noqa: PLC0415
+    from omegaconf.nodes import AnyNode, ValueNode  # noqa: PLC0415
+    from torch.torch_version import TorchVersion  # noqa: PLC0415
+
+    return [
+        TorchVersion,
+        DictConfig,
+        ListConfig,
+        ContainerMetadata,
+        Metadata,
+        AnyNode,
+        ValueNode,
+        Any,
+        defaultdict,
+        dict,
+        list,
+        int,
+        float,
+        str,
+        bool,
+        tuple,
+    ]
+
+
 @contextmanager
 def _safe_fp16_istft():
-    """Keep cuFFT happy when Apollo runs under FP16 autocast (win=882 is not a power of 2)."""
+    """Legacy helper retained temporarily until Phase 2 replaces it with ApolloFP16Adapter."""
     orig_complex = torch.complex
     orig_istft = torch.istft
 
@@ -78,10 +184,11 @@ def _safe_fp16_istft():
 
 
 def download_apollo_weights(
-    checkpoint: str = OFFICIAL_REPO_ID,
+    checkpoint: str = "official",
     weights_dir: Path = DEFAULT_WEIGHTS_DIR,
+    expected_sha256: Optional[str] = None,
 ) -> Path:
-    """Resolve local checkpoint or download official/universal Apollo weights."""
+    """Resolve and SHA-256 verify official/universal Apollo weights (or local checkpoint)."""
     weights_dir = Path(weights_dir)
     weights_dir.mkdir(parents=True, exist_ok=True)
 
@@ -89,36 +196,46 @@ def download_apollo_weights(
     if ref.lower() in ("official", OFFICIAL_REPO_ID.lower()):
         cached_file = weights_dir / OFFICIAL_FILENAME
         if cached_file.is_file():
+            verify_file_sha256(cached_file, OFFICIAL_SHA256, "Apollo official")
             return cached_file
-        local_path = hf_hub_download(
-            repo_id=OFFICIAL_REPO_ID,
-            filename=OFFICIAL_FILENAME,
-            local_dir=str(weights_dir),
+        local_path = Path(
+            hf_hub_download(
+                repo_id=OFFICIAL_REPO_ID,
+                filename=OFFICIAL_FILENAME,
+                revision=OFFICIAL_REVISION,
+                local_dir=str(weights_dir),
+            )
         )
-        return Path(local_path)
+        verify_file_sha256(local_path, OFFICIAL_SHA256, "Apollo official")
+        return local_path
 
     if ref.lower() in ("universal", "uni", "apollo_model_uni", "apollo_model_uni.ckpt"):
         cached_file = weights_dir / UNIVERSAL_LOCAL_FILENAME
         if cached_file.is_file():
+            verify_file_sha256(cached_file, UNIVERSAL_SHA256, "Apollo universal")
             return cached_file
         downloaded = Path(
             hf_hub_download(
                 repo_id=UNIVERSAL_REPO_ID,
                 filename=UNIVERSAL_REPO_FILENAME,
+                revision=UNIVERSAL_REVISION,
                 local_dir=str(weights_dir),
             )
         )
+        verify_file_sha256(downloaded, UNIVERSAL_SHA256, "Apollo universal")
         if downloaded != cached_file and downloaded.is_file():
             downloaded.replace(cached_file)
         return cached_file
 
     candidate = Path(ref)
     if candidate.is_file():
+        if expected_sha256:
+            verify_file_sha256(candidate, expected_sha256, f"local checkpoint {candidate.name}")
         return candidate
 
     raise FileNotFoundError(
         f"Apollo checkpoint not found: {checkpoint}. "
-        "Use 'official', 'universal', or a local .bin/.ckpt path."
+        "Use 'official', 'universal', or an existing local .bin/.ckpt path."
     )
 
 
@@ -126,25 +243,48 @@ def load_apollo_model(
     checkpoint: str,
     device: torch.device,
     weights_dir: Path = DEFAULT_WEIGHTS_DIR,
+    expected_sha256: Optional[str] = None,
 ) -> tuple[torch.nn.Module, dict]:
-    """Load official (256-dim) or community/universal (384-dim) Apollo checkpoint."""
+    """Load verified official (256-dim) or universal (384-dim) Apollo checkpoint with weights_only=True."""
     _ensure_apollo_on_path()
     import look2hear.models  # noqa: PLC0415
 
-    ckpt_path = download_apollo_weights(checkpoint, weights_dir)
-    conf = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    ckpt_path = download_apollo_weights(checkpoint, weights_dir, expected_sha256=expected_sha256)
+
+    safe_globals = _minimal_apollo_safe_globals()
+    with torch.serialization.safe_globals(safe_globals):
+        conf = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
 
     if isinstance(conf, dict) and "state_dict" in conf:
         state_dict = conf["state_dict"]
         model_name = conf.get("model_name", "Apollo")
-    else:
+    elif isinstance(conf, dict):
         state_dict = conf
         model_name = "Apollo"
+    else:
+        raise ValueError(f"Unsupported checkpoint container type: {type(conf).__name__}")
 
-    # Auto-detect feature_dim (256 for official, 384 for apollo_model_uni.ckpt) and layer count
-    feature_dim = 256
-    if "BN.0.1.weight" in state_dict:
-        feature_dim = int(state_dict["BN.0.1.weight"].shape[0])
+    if model_name != "Apollo":
+        raise ValueError(f"Unexpected model_name '{model_name}' in checkpoint (expected 'Apollo').")
+
+    if not isinstance(state_dict, dict) or not state_dict:
+        raise ValueError("Checkpoint state_dict is empty or invalid.")
+
+    allowed_dtypes = (torch.float32, torch.float16, torch.bfloat16, torch.int64)
+    for k, v in state_dict.items():
+        if not isinstance(v, torch.Tensor):
+            raise ValueError(f"Checkpoint parameter '{k}' is not a Tensor ({type(v).__name__}).")
+        if v.dtype not in allowed_dtypes:
+            raise ValueError(f"Unsupported dtype {v.dtype} for parameter '{k}'.")
+        if v.is_floating_point() and not bool(torch.isfinite(v).all()):
+            raise ValueError(f"Checkpoint parameter '{k}' contains NaN or Inf values.")
+
+    if "BN.0.1.weight" not in state_dict or state_dict["BN.0.1.weight"].ndim != 3:
+        raise ValueError("Checkpoint is missing expected Apollo 'BN.0.1.weight' tensor.")
+
+    feature_dim = int(state_dict["BN.0.1.weight"].shape[0])
+    if feature_dim not in (256, 384):
+        raise ValueError(f"Unexpected Apollo feature_dim={feature_dim} (expected 256 or 384).")
 
     layer_indices = set()
     for key in state_dict.keys():
@@ -153,6 +293,8 @@ def load_apollo_model(
             if len(parts) > 1 and parts[1].isdigit():
                 layer_indices.add(int(parts[1]))
     layer = max(layer_indices) + 1 if layer_indices else 6
+    if not (1 <= layer <= 24):
+        raise ValueError(f"Unexpected Apollo layer count: {layer}")
 
     model_class = look2hear.models.get(model_name)
     model = model_class(
@@ -161,7 +303,7 @@ def load_apollo_model(
         feature_dim=feature_dim,
         layer=layer,
     )
-    model.load_state_dict(state_dict)
+    model.load_state_dict(state_dict, strict=True)
     model = model.to(device).eval()
 
     meta = {
@@ -169,16 +311,17 @@ def load_apollo_model(
         "model_name": model_name,
         "feature_dim": feature_dim,
         "layer": layer,
+        "upstream_commit": APOLLO_UPSTREAM_COMMIT,
     }
     return model, meta
 
 
 class ApolloRunner:
-    """Wrapper around JusperLee/Apollo for Step 1 offline benchmarking."""
+    """Wrapper around JusperLee/Apollo for offline benchmarking."""
 
     def __init__(
         self,
-        checkpoint: str = OFFICIAL_REPO_ID,
+        checkpoint: str = "official",
         device: str = "auto",
         weights_dir: Path = DEFAULT_WEIGHTS_DIR,
     ) -> None:
@@ -189,6 +332,7 @@ class ApolloRunner:
         else:
             self.device = torch.device(device)
         self.model = None
+        self.model_meta: dict = {}
         self.load_time_sec: float = 0.0
 
     def load(self) -> float:
@@ -233,7 +377,6 @@ class ApolloRunner:
         audio_44k = resample_audio(audio, sr, APOLLO_SAMPLE_RATE)
         duration_sec = audio_44k.shape[-1] / APOLLO_SAMPLE_RATE
 
-        # Apollo expects [batch=1, channels, samples]
         tensor_in = torch.from_numpy(np.ascontiguousarray(audio_44k)).unsqueeze(0)
 
         chunk_samples, overlap_samples, chunk_pad_samples = resolve_chunking(
@@ -242,7 +385,6 @@ class ApolloRunner:
             chunk_pad_seconds,
         )
 
-        # Warmup pass so CUDA kernel compilation does not skew measured RTF
         if warmup and self.device.type == "cuda":
             warm_len = min(tensor_in.shape[-1], int(round(max(chunk_seconds, 0.5) * APOLLO_SAMPLE_RATE)))
             warm_in = tensor_in[..., :warm_len].to(self.device)

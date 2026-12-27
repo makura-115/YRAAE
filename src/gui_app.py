@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
+import os
+import threading
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -35,7 +38,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.audio_router import AudioDeviceInfo, RealtimeAudioRouter, get_wasapi_devices
+from src.audio_router import (
+    AudioDeviceInfo,
+    RealtimeAudioRouter,
+    check_audio_device_format,
+    get_wasapi_devices,
+    is_self_loop_route,
+    is_virtual_cable_input,
+)
 from src.dsp_effects import DSPFinishChain, DSPParams
 from src.media_controller import MediaState, WindowsMediaController
 from src.realtime_engine import PRESETS, RESTORE_MODES, StreamingApolloProcessor
@@ -56,6 +66,7 @@ DEFAULT_CONFIG = {
     "eq_air_db": 0.0,
     "stereo_width": 1.00,
     "output_volume": 1.00,
+    "muted": False,
     "input_device_name": "",
     "output_device_name": "",
     "sr": 48000,
@@ -271,83 +282,184 @@ QPushButton#MuteBtnOn {{
 """
 
 
-def load_config() -> dict:
+def _safe_float(val, default: float, lo: float, hi: float) -> float:
+    try:
+        if isinstance(val, bool):
+            return default
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return float(min(max(f, lo), hi))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_bool(val, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    return default
+
+
+def _safe_str(val, default: str) -> str:
+    return val if isinstance(val, str) else default
+
+
+def validate_config(raw: object) -> dict:
+    """Validate and clamp loaded config values against schema defaults."""
     cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.is_file():
-        try:
-            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                cfg.update(loaded)
-        except Exception:  # noqa: BLE001
-            pass
+    if not isinstance(raw, dict):
+        return cfg
+
+    model = _safe_str(raw.get("model"), cfg["model"])
+    cfg["model"] = model if model in ("official", "universal") else DEFAULT_CONFIG["model"]
+
+    preset = _safe_str(raw.get("preset"), cfg["preset"])
+    cfg["preset"] = preset if preset in PRESETS else DEFAULT_CONFIG["preset"]
+
+    rmode = _safe_str(raw.get("restore_mode"), cfg["restore_mode"])
+    cfg["restore_mode"] = rmode if rmode in RESTORE_MODES else DEFAULT_CONFIG["restore_mode"]
+
+    cfg["crossover_hz"] = _safe_float(raw.get("crossover_hz"), DEFAULT_CONFIG["crossover_hz"], 6000.0, 18000.0)
+    cfg["wet_mix"] = _safe_float(raw.get("wet_mix"), DEFAULT_CONFIG["wet_mix"], 0.0, 1.0)
+    cfg["dsp_enabled"] = _safe_bool(raw.get("dsp_enabled"), DEFAULT_CONFIG["dsp_enabled"])
+    cfg["exciter"] = _safe_float(raw.get("exciter"), DEFAULT_CONFIG["exciter"], 0.0, 1.0)
+    cfg["eq_low_db"] = _safe_float(raw.get("eq_low_db"), DEFAULT_CONFIG["eq_low_db"], -6.0, 6.0)
+    cfg["eq_mid_db"] = _safe_float(raw.get("eq_mid_db"), DEFAULT_CONFIG["eq_mid_db"], -6.0, 6.0)
+    cfg["eq_air_db"] = _safe_float(raw.get("eq_air_db"), DEFAULT_CONFIG["eq_air_db"], -6.0, 6.0)
+    cfg["stereo_width"] = _safe_float(raw.get("stereo_width"), DEFAULT_CONFIG["stereo_width"], 0.80, 1.40)
+    cfg["output_volume"] = _safe_float(raw.get("output_volume"), DEFAULT_CONFIG["output_volume"], 0.0, 1.0)
+    cfg["muted"] = _safe_bool(raw.get("muted"), DEFAULT_CONFIG["muted"])
+    cfg["input_device_name"] = _safe_str(raw.get("input_device_name"), "")
+    cfg["output_device_name"] = _safe_str(raw.get("output_device_name"), "")
+
+    sr_raw = raw.get("sr", DEFAULT_CONFIG["sr"])
+    try:
+        sr_int = int(sr_raw) if not isinstance(sr_raw, bool) else DEFAULT_CONFIG["sr"]
+    except (TypeError, ValueError):
+        sr_int = DEFAULT_CONFIG["sr"]
+    cfg["sr"] = sr_int if sr_int in (44100, 48000, 96000) else DEFAULT_CONFIG["sr"]
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def load_config() -> dict:
+    if CONFIG_PATH.is_file():
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            return validate_config(loaded)
+        except Exception:  # noqa: BLE001
+            pass
+    return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict) -> Optional[str]:
+    """Atomically save config.json in the same directory. Returns error string on failure, else None."""
+    tmp_path = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.tmp.{os.getpid()}")
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        pass
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(validate_config(cfg), indent=2, ensure_ascii=False)
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(str(tmp_path), str(CONFIG_PATH))
+        return None
+    except Exception as exc:  # noqa: BLE001
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+        return f"{type(exc).__name__}: {exc}"
 
 
 class EngineStartWorker(QThread):
-    """Loads Apollo weights & starts WASAPI router off the UI thread."""
+    """Loads Apollo weights & starts WASAPI router off the UI thread with cancel & rollback."""
 
-    started_ok = Signal(object, object, float)  # (processor, router, load_sec)
-    failed = Signal(str)
+    started_ok = Signal(int, object, object, float)  # (generation, processor, router, load_sec)
+    failed = Signal(int, str)                        # (generation, error_msg)
 
     def __init__(
         self,
+        generation: int,
+        cancel_event: threading.Event,
         in_dev: AudioDeviceInfo,
         out_dev: AudioDeviceInfo,
         sr: int,
         model_key: str,
         preset_key: str,
-        restore_mode: str,
-        crossover_hz: float,
-        wet_mix: float,
-        bypass: bool,
-        output_volume: float,
+        get_live_settings: Callable[[], dict],
         dsp_chain: DSPFinishChain,
     ) -> None:
         super().__init__()
+        self.generation = int(generation)
+        self.cancel_event = cancel_event
         self.in_dev = in_dev
         self.out_dev = out_dev
         self.sr = sr
         self.model_key = model_key
         self.preset_key = preset_key
-        self.restore_mode = restore_mode
-        self.crossover_hz = crossover_hz
-        self.wet_mix = wet_mix
-        self.bypass = bypass
-        self.output_volume = output_volume
+        self.get_live_settings = get_live_settings
         self.dsp_chain = dsp_chain
 
     def run(self) -> None:
+        processor: Optional[StreamingApolloProcessor] = None
+        router: Optional[RealtimeAudioRouter] = None
+        handed_off = False
         try:
+            if self.cancel_event.is_set():
+                return
+
+            check_audio_device_format(self.in_dev, self.out_dev, self.sr, channels=2)
+            if self.cancel_event.is_set():
+                return
+
+            snap = self.get_live_settings()
             processor = StreamingApolloProcessor(
                 io_sr=self.sr,
                 channels=2,
                 preset=PRESETS[self.preset_key],
                 use_fp16=True,
-                restore_mode=self.restore_mode,
-                crossover_hz=self.crossover_hz,
+                restore_mode=snap["restore_mode"],
+                crossover_hz=snap["crossover_hz"],
                 checkpoint=self.model_key,
             )
             load_sec = processor.load()
+
+            if self.cancel_event.is_set():
+                return
+
+            # Re-read live UI settings right before stream creation so changes during load apply at sample 0
+            snap = self.get_live_settings()
+            processor.restore_mode = snap["restore_mode"]
+            processor.crossover_hz = snap["crossover_hz"]
+
             router = RealtimeAudioRouter(
                 processor=processor,
                 input_device=self.in_dev,
                 output_device=self.out_dev,
-                wet_mix=self.wet_mix,
-                bypass=self.bypass,
-                output_volume=self.output_volume,
+                wet_mix=snap["wet_mix"],
+                bypass=snap["bypass"],
+                output_volume=snap["output_volume"],
+                muted=snap["muted"],
                 dsp_chain=self.dsp_chain,
             )
+            if self.cancel_event.is_set():
+                return
+
             router.start()
-            self.started_ok.emit(processor, router, load_sec)
+
+            if self.cancel_event.is_set():
+                return
+
+            handed_off = True
+            self.started_ok.emit(self.generation, processor, router, load_sec)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            if not self.cancel_event.is_set():
+                self.failed.emit(self.generation, f"{type(exc).__name__}: {exc}")
+        finally:
+            if not handed_off:
+                stopped = True
+                if router is not None:
+                    stopped = router.stop()
+                if processor is not None and stopped:
+                    processor.unload()
 
 
 class DualSpectrumWidget(QWidget):
@@ -624,7 +736,9 @@ class ApolloConsoleWindow(QMainWindow):
         self.resize(980, 825)
         self.setMinimumSize(900, 765)
 
-        self.cfg = load_config()
+        self.cfg = validate_config(load_config())
+        self._saved_input_name: str = str(self.cfg.get("input_device_name", ""))
+        self._saved_output_name: str = str(self.cfg.get("output_device_name", ""))
         self.inputs: List[AudioDeviceInfo] = []
         self.outputs: List[AudioDeviceInfo] = []
 
@@ -643,16 +757,42 @@ class ApolloConsoleWindow(QMainWindow):
         self.processor: Optional[StreamingApolloProcessor] = None
         self.router: Optional[RealtimeAudioRouter] = None
         self.start_worker: Optional[EngineStartWorker] = None
+        self._start_gen: int = 0
+        self._start_cancel: Optional[threading.Event] = None
+        self._closing: bool = False
+        self._deferred_close_ready: bool = False
+        self._close_hooked: bool = False
+        self._restoring: bool = True
+        self._config_dirty: bool = False
+        self._live_lock = threading.Lock()
+        self._live_settings: dict = {
+            "restore_mode": str(self.cfg["restore_mode"]),
+            "crossover_hz": float(self.cfg["crossover_hz"]),
+            "wet_mix": float(self.cfg["wet_mix"]),
+            "bypass": False,
+            "output_volume": float(self.cfg["output_volume"]),
+            "muted": bool(self.cfg["muted"]),
+        }
+
         self.media_ctrl = WindowsMediaController(poll_interval_sec=0.4)
         self.media_ctrl.start()
         self.bypass = False
-        self.muted = False
+        self.muted = bool(self.cfg["muted"])
         self.is_loading = False
 
         self._build_ui()
         self._bind_shortcuts()
-        self._refresh_devices()
-        self._sync_ui_from_config()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(250)
+        self._save_timer.timeout.connect(self._flush_config_save)
+
+        try:
+            self._refresh_devices()
+            self._sync_ui_from_config()
+        finally:
+            self._restoring = False
 
         # 30 fps live telemetry, meter & spectrum timer
         self.ui_timer = QTimer(self)
@@ -660,8 +800,12 @@ class ApolloConsoleWindow(QMainWindow):
         self.ui_timer.timeout.connect(self._on_ui_tick)
         self.ui_timer.start()
 
+        self._auto_start_timer = QTimer(self)
+        self._auto_start_timer.setSingleShot(True)
+        self._auto_start_timer.setInterval(200)
+        self._auto_start_timer.timeout.connect(self._try_auto_start)
         if auto_start:
-            QTimer.singleShot(200, self.start_engine)
+            self._auto_start_timer.start()
 
     # ------------------------------------------------------------------ UI Build
     def _build_ui(self) -> None:
@@ -1023,60 +1167,161 @@ class ApolloConsoleWindow(QMainWindow):
     # ------------------------------------------------------------------ Devices & Config
     def _refresh_devices(self) -> None:
         self.inputs, self.outputs = get_wasapi_devices()
-        prev_in = self.cmb_in.currentText() or self.cfg.get("input_device_name", "")
-        prev_out = self.cmb_out.currentText() or self.cfg.get("output_device_name", "")
 
-        self.cmb_in.clear()
-        best_in = 0
-        for i, d in enumerate(self.inputs):
-            self.cmb_in.addItem(f"[{d.index}] {d.name} ({d.default_samplerate}Hz)", d)
-            if prev_in and d.name in prev_in:
-                best_in = i
-            elif not prev_in and ("CABLE OUTPUT" in d.name.upper() or "VB-AUDIO" in d.name.upper()):
-                best_in = i
-        if self.inputs:
-            self.cmb_in.setCurrentIndex(best_in)
+        cur_in = self.cmb_in.currentData()
+        cur_out = self.cmb_out.currentData()
+        target_in_name = cur_in.name if isinstance(cur_in, AudioDeviceInfo) else self._saved_input_name
+        target_out_name = cur_out.name if isinstance(cur_out, AudioDeviceInfo) else self._saved_output_name
 
-        self.cmb_out.clear()
-        best_out = 0
-        for i, d in enumerate(self.outputs):
-            self.cmb_out.addItem(f"[{d.index}] {d.name} ({d.default_samplerate}Hz)", d)
-            if prev_out and d.name in prev_out:
-                best_out = i
-            elif not prev_out and d.is_default_output:
-                best_out = i
-        if self.outputs:
-            self.cmb_out.setCurrentIndex(best_out)
+        with QSignalBlocker(self.cmb_in):
+            self.cmb_in.clear()
+            selected_in = -1
+            if target_in_name:
+                exact = [i for i, d in enumerate(self.inputs) if d.name == target_in_name]
+                if len(exact) == 1:
+                    selected_in = exact[0]
+            else:
+                vb_indices = [i for i, d in enumerate(self.inputs) if is_virtual_cable_input(d)]
+                if len(vb_indices) == 1:
+                    selected_in = vb_indices[0]
+
+            if selected_in < 0:
+                placeholder = (
+                    f"[MISSING] {target_in_name} (未接続 - 入力を選択)"
+                    if target_in_name
+                    else "[SELECT INPUT] VB-Cable未検出 - 入力を選択してください"
+                )
+                self.cmb_in.addItem(placeholder, None)
+                offset = 1
+            else:
+                offset = 0
+
+            for d in self.inputs:
+                self.cmb_in.addItem(f"[{d.index}] {d.name} ({d.default_samplerate}Hz)", d)
+
+            self.cmb_in.setCurrentIndex(selected_in + offset if selected_in >= 0 else 0)
+
+        with QSignalBlocker(self.cmb_out):
+            self.cmb_out.clear()
+            selected_out = -1
+            if target_out_name:
+                exact = [i for i, d in enumerate(self.outputs) if d.name == target_out_name]
+                if len(exact) == 1:
+                    selected_out = exact[0]
+            else:
+                defaults = [i for i, d in enumerate(self.outputs) if d.is_default_output]
+                if len(defaults) == 1:
+                    selected_out = defaults[0]
+
+            if selected_out < 0:
+                placeholder = (
+                    f"[MISSING] {target_out_name} (未接続 - 出力を選択)"
+                    if target_out_name
+                    else "[SELECT OUTPUT] 出力デバイスを選択してください"
+                )
+                self.cmb_out.addItem(placeholder, None)
+                offset = 1
+            else:
+                offset = 0
+
+            for d in self.outputs:
+                self.cmb_out.addItem(f"[{d.index}] {d.name} ({d.default_samplerate}Hz)", d)
+
+            self.cmb_out.setCurrentIndex(selected_out + offset if selected_out >= 0 else 0)
 
     def _sync_ui_from_config(self) -> None:
-        self.sld_wet.setValue(int(round(float(self.cfg["wet_mix"]) * 100)))
-        self.sld_xover.setValue(int(round(float(self.cfg["crossover_hz"]) / 1000.0)))
-        self.sld_exciter.setValue(int(round(float(self.cfg["exciter"]) * 100)))
-        self.sld_eq_low.setValue(int(round(float(self.cfg["eq_low_db"]) * 10)))
-        self.sld_eq_mid.setValue(int(round(float(self.cfg["eq_mid_db"]) * 10)))
-        self.sld_eq_air.setValue(int(round(float(self.cfg["eq_air_db"]) * 10)))
-        self.sld_width.setValue(int(round(float(self.cfg["stereo_width"]) * 100)))
-        self.sld_volume.setValue(int(round(float(self.cfg.get("output_volume", 1.0)) * 100)))
+        widgets = (
+            self.sld_wet,
+            self.sld_xover,
+            self.sld_exciter,
+            self.sld_eq_low,
+            self.sld_eq_mid,
+            self.sld_eq_air,
+            self.sld_width,
+            self.sld_volume,
+            self.cmb_model,
+            self.cmb_preset,
+        )
+        blockers = [QSignalBlocker(w) for w in widgets]
+        try:
+            wet_pct = int(round(float(self.cfg["wet_mix"]) * 100))
+            xover_khz = int(round(float(self.cfg["crossover_hz"]) / 1000.0))
+            exc_pct = int(round(float(self.cfg["exciter"]) * 100))
+            eq_low_t = int(round(float(self.cfg["eq_low_db"]) * 10))
+            eq_mid_t = int(round(float(self.cfg["eq_mid_db"]) * 10))
+            eq_air_t = int(round(float(self.cfg["eq_air_db"]) * 10))
+            wid_pct = int(round(float(self.cfg["stereo_width"]) * 100))
+            vol_pct = int(round(float(self.cfg["output_volume"]) * 100))
+
+            self.sld_wet.setValue(wet_pct)
+            self.sld_xover.setValue(xover_khz)
+            self.sld_exciter.setValue(exc_pct)
+            self.sld_eq_low.setValue(eq_low_t)
+            self.sld_eq_mid.setValue(eq_mid_t)
+            self.sld_eq_air.setValue(eq_air_t)
+            self.sld_width.setValue(wid_pct)
+            self.sld_volume.setValue(vol_pct)
+
+            idx_m = self.cmb_model.findData(self.cfg["model"])
+            if idx_m >= 0:
+                self.cmb_model.setCurrentIndex(idx_m)
+            idx_p = self.cmb_preset.findData(self.cfg["preset"])
+            if idx_p >= 0:
+                self.cmb_preset.setCurrentIndex(idx_p)
+        finally:
+            del blockers
+
+        # Sync all visual labels, mode buttons, and DSP state in one pass (no config writes!)
+        self.lbl_wet.setText(f"{self.sld_wet.value():3d}%")
+        self.lbl_xover.setText(f"{self.sld_xover.value():2d} kHz")
+        self.lbl_exciter.setText(f"{self.sld_exciter.value():3d}%")
+        self.lbl_eq_low.setText(f"{self.sld_eq_low.value()/10:+4.1f} dB")
+        self.lbl_eq_mid.setText(f"{self.sld_eq_mid.value()/10:+4.1f} dB")
+        self.lbl_eq_air.setText(f"{self.sld_eq_air.value()/10:+4.1f} dB")
+        self.lbl_width.setText(f"{self.sld_width.value():3d}%")
+
+        self.muted = bool(self.cfg.get("muted", False))
         self._update_volume_label()
-
-        idx_m = self.cmb_model.findData(self.cfg.get("model", "official"))
-        if idx_m >= 0:
-            self.cmb_model.setCurrentIndex(idx_m)
-        idx_p = self.cmb_preset.findData(self.cfg.get("preset", "quality"))
-        if idx_p >= 0:
-            self.cmb_preset.setCurrentIndex(idx_p)
-
-        self.set_restore_mode(self.cfg.get("restore_mode", "additive"))
+        self._apply_restore_mode_ui(str(self.cfg["restore_mode"]))
+        self.dsp_chain.update(
+            enabled=bool(self.cfg["dsp_enabled"]),
+            exciter=self.sld_exciter.value() / 100.0,
+            eq_low_db=self.sld_eq_low.value() / 10.0,
+            eq_mid_db=self.sld_eq_mid.value() / 10.0,
+            eq_air_db=self.sld_eq_air.value() / 10.0,
+            stereo_width=self.sld_width.value() / 100.0,
+        )
         self._update_dsp_toggle_style()
         self._update_bypass_style()
+        self._sync_live_snapshot()
 
-    def _collect_and_save_config(self) -> None:
+    def _sync_live_snapshot(self) -> None:
+        with self._live_lock:
+            self._live_settings = {
+                "restore_mode": str(self.cfg.get("restore_mode", "additive")),
+                "crossover_hz": float(self.sld_xover.value() * 1000),
+                "wet_mix": self.sld_wet.value() / 100.0,
+                "bypass": bool(self.bypass),
+                "output_volume": self.sld_volume.value() / 100.0,
+                "muted": bool(self.muted),
+            }
+
+    def _get_live_settings(self) -> dict:
+        with self._live_lock:
+            return dict(self._live_settings)
+
+    def _collect_config_dict(self) -> dict:
         in_dev: Optional[AudioDeviceInfo] = self.cmb_in.currentData()
         out_dev: Optional[AudioDeviceInfo] = self.cmb_out.currentData()
+        if isinstance(in_dev, AudioDeviceInfo):
+            self._saved_input_name = in_dev.name
+        if isinstance(out_dev, AudioDeviceInfo):
+            self._saved_output_name = out_dev.name
+
         self.cfg.update(
             {
-                "model": self.cmb_model.currentData() or "official",
-                "preset": self.cmb_preset.currentData() or "quality",
+                "model": self.cmb_model.currentData() or self.cfg.get("model", "official"),
+                "preset": self.cmb_preset.currentData() or self.cfg.get("preset", "quality"),
                 "restore_mode": self.cfg.get("restore_mode", "additive"),
                 "crossover_hz": float(self.sld_xover.value() * 1000),
                 "wet_mix": self.sld_wet.value() / 100.0,
@@ -1087,15 +1332,42 @@ class ApolloConsoleWindow(QMainWindow):
                 "eq_air_db": self.sld_eq_air.value() / 10.0,
                 "stereo_width": self.sld_width.value() / 100.0,
                 "output_volume": self.sld_volume.value() / 100.0,
-                "input_device_name": in_dev.name if in_dev else "",
-                "output_device_name": out_dev.name if out_dev else "",
+                "muted": bool(self.muted),
+                # Preserve original saved device names when a placeholder [MISSING] item is shown
+                "input_device_name": self._saved_input_name,
+                "output_device_name": self._saved_output_name,
             }
         )
-        save_config(self.cfg)
+        return dict(self.cfg)
+
+    def _schedule_config_save(self) -> None:
+        if self._restoring:
+            return
+        self._collect_config_dict()
+        self._config_dirty = True
+        self._save_timer.start()
+
+    def _flush_config_save(self) -> None:
+        if self._restoring or not self._config_dirty:
+            return
+        self._save_timer.stop()
+        snapshot = self._collect_config_dict()
+        self._config_dirty = False
+        err = save_config(snapshot)
+        if isinstance(err, str) and err:
+            self.lbl_telemetry.setText(f"WARN: 設定の保存に失敗しました ({err})")
+
+    def _collect_and_save_config(self) -> None:
+        if self._restoring:
+            return
+        self._collect_config_dict()
+        self._config_dirty = True
+        self._flush_config_save()
 
     # ------------------------------------------------------------------ Interactive Handlers
     def toggle_bypass(self) -> None:
         self.bypass = not self.bypass
+        self._sync_live_snapshot()
         if self.router is not None:
             self.router.bypass = self.bypass
         self._update_bypass_style()
@@ -1115,46 +1387,55 @@ class ApolloConsoleWindow(QMainWindow):
         nxt = RESTORE_MODES[(RESTORE_MODES.index(cur) + 1) % len(RESTORE_MODES)]
         self.set_restore_mode(nxt)
 
-    def set_restore_mode(self, mode: str) -> None:
+    def _apply_restore_mode_ui(self, mode: str) -> None:
         if mode not in RESTORE_MODES:
             mode = "additive"
         self.cfg["restore_mode"] = mode
-        if self.processor is not None:
-            self.processor.restore_mode = mode
         for key, btn in self.mode_buttons.items():
             btn.setProperty("active", key == mode)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self.sld_xover.setEnabled(mode != "full")
-        self._collect_and_save_config()
+
+    def set_restore_mode(self, mode: str) -> None:
+        self._apply_restore_mode_ui(mode)
+        self._sync_live_snapshot()
+        if self.processor is not None:
+            self.processor.restore_mode = self.cfg["restore_mode"]
+        self._schedule_config_save()
 
     def _on_wet_changed(self, value: int) -> None:
         self.lbl_wet.setText(f"{value:3d}%")
+        self._sync_live_snapshot()
         if self.router is not None:
             self.router.wet_mix = value / 100.0
-        self._collect_and_save_config()
+        self._schedule_config_save()
 
     def _on_xover_changed(self, khz: int) -> None:
         self.lbl_xover.setText(f"{khz:2d} kHz")
+        self._sync_live_snapshot()
         if self.processor is not None:
             self.processor.crossover_hz = float(khz * 1000)
-        self._collect_and_save_config()
+        self._schedule_config_save()
 
     def toggle_mute(self) -> None:
         self.muted = not self.muted
+        self._sync_live_snapshot()
         if self.router is not None:
             self.router.muted = self.muted
         self._update_volume_label()
+        self._schedule_config_save()
 
     def _on_volume_changed(self, value: int) -> None:
         if self.muted and value > 0:
             self.muted = False
             if self.router is not None:
                 self.router.muted = False
+        self._sync_live_snapshot()
         if self.router is not None:
             self.router.output_volume = value / 100.0
         self._update_volume_label()
-        self._collect_and_save_config()
+        self._schedule_config_save()
 
     def _update_volume_label(self) -> None:
         val = self.sld_volume.value()
@@ -1174,7 +1455,7 @@ class ApolloConsoleWindow(QMainWindow):
     def toggle_dsp(self) -> None:
         self.dsp_chain.update(enabled=not self.dsp_chain.params.enabled)
         self._update_dsp_toggle_style()
-        self._collect_and_save_config()
+        self._schedule_config_save()
 
     def _update_dsp_toggle_style(self) -> None:
         on = self.dsp_chain.params.enabled
@@ -1210,57 +1491,109 @@ class ApolloConsoleWindow(QMainWindow):
             eq_air_db=air / 10.0,
             stereo_width=wid / 100.0,
         )
-        self._collect_and_save_config()
+        self._schedule_config_save()
 
     # ------------------------------------------------------------------ Engine Lifecycle
-    def start_engine(self) -> None:
-        if self.is_loading:
+    def _try_auto_start(self) -> None:
+        if self._closing or self.is_loading:
             return
-        in_dev: Optional[AudioDeviceInfo] = self.cmb_in.currentData()
-        out_dev: Optional[AudioDeviceInfo] = self.cmb_out.currentData()
-        if in_dev is None or out_dev is None:
-            QMessageBox.warning(self, "Audio Device Error", "入力または出力デバイスが見つかりません。")
+        in_dev = self.cmb_in.currentData()
+        out_dev = self.cmb_out.currentData()
+        if not isinstance(in_dev, AudioDeviceInfo) or not isinstance(out_dev, AudioDeviceInfo):
+            self.lbl_telemetry.setText(
+                "YRAAE // STANDBY: 入出力デバイスが未確定のため自動起動を保留しました（デバイス選択後に START）"
+            )
+            return
+        if is_self_loop_route(in_dev, out_dev):
+            self.lbl_telemetry.setText(
+                "YRAAE // BLOCKED: 仮想ケーブルの自己ループ経路を検出しました（出力に物理DACを選択してください）"
+            )
+            return
+        self.start_engine()
+
+    def start_engine(self) -> None:
+        if self.is_loading or self._closing:
+            return
+        in_dev = self.cmb_in.currentData()
+        out_dev = self.cmb_out.currentData()
+        if not isinstance(in_dev, AudioDeviceInfo) or not isinstance(out_dev, AudioDeviceInfo):
+            QMessageBox.warning(
+                self,
+                "Audio Device Error",
+                "有効な入力・出力デバイスを選択してから START を押してください。",
+            )
+            return
+        if is_self_loop_route(in_dev, out_dev):
+            QMessageBox.warning(
+                self,
+                "Audio Routing Error",
+                "仮想ケーブルの出力と入力がループしています。\n出力デバイスには物理DAC／スピーカーを選択してください。",
+            )
             return
 
-        self.stop_engine()
+        if not self.stop_engine():
+            self.lbl_telemetry.setText("WARN: 前回ワーカーの停止完了を待機中です。数秒後に再試行してください。")
+            return
+
         self._collect_and_save_config()
+        self._sync_live_snapshot()
+
+        self._start_gen += 1
+        gen = self._start_gen
+        cancel_ev = threading.Event()
+        self._start_cancel = cancel_ev
 
         self.is_loading = True
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(False)
         self.lbl_status_dot.setText("◐ LOADING")
         self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
-        self.lbl_telemetry.setText("Loading Apollo model & warming up CUDA kernels on RTX 3060...")
+        self.lbl_telemetry.setText("Loading Apollo model & verifying audio devices...")
 
-        self.start_worker = EngineStartWorker(
+        worker = EngineStartWorker(
+            generation=gen,
+            cancel_event=cancel_ev,
             in_dev=in_dev,
             out_dev=out_dev,
             sr=int(self.cfg["sr"]),
             model_key=str(self.cmb_model.currentData() or "official"),
             preset_key=str(self.cmb_preset.currentData() or "quality"),
-            restore_mode=str(self.cfg.get("restore_mode", "additive")),
-            crossover_hz=float(self.sld_xover.value() * 1000),
-            wet_mix=self.sld_wet.value() / 100.0,
-            bypass=self.bypass,
-            output_volume=self.sld_volume.value() / 100.0,
+            get_live_settings=self._get_live_settings,
             dsp_chain=self.dsp_chain,
         )
-        self.start_worker.started_ok.connect(self._on_engine_started)
-        self.start_worker.failed.connect(self._on_engine_failed)
-        self.start_worker.start()
+        worker.started_ok.connect(self._on_engine_started)
+        worker.failed.connect(self._on_engine_failed)
+        self.start_worker = worker
+        worker.start()
 
-    def _on_engine_started(self, processor, router, load_sec: float) -> None:
+    def _on_engine_started(self, gen: int, processor, router, load_sec: float) -> None:
+        if self._closing or gen != self._start_gen:
+            # Stale or canceled startup: immediately clean up owned resources
+            stopped = router.stop()
+            if stopped:
+                processor.unload()
+            return
+
         self.is_loading = False
         self.processor = processor
         self.router = router
-        self.router.muted = self.muted
-        self.router.output_volume = self.sld_volume.value() / 100.0
+        # Re-apply latest live UI controls in case user changed them right as startup finished
+        snap = self._get_live_settings()
+        self.processor.restore_mode = snap["restore_mode"]
+        self.processor.crossover_hz = snap["crossover_hz"]
+        self.router.bypass = snap["bypass"]
+        self.router.wet_mix = snap["wet_mix"]
+        self.router.output_volume = snap["output_volume"]
+        self.router.muted = snap["muted"]
+
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(True)
         self.lbl_status_dot.setText("● LIVE")
         self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_GREEN}; font-weight: bold;")
 
-    def _on_engine_failed(self, err_msg: str) -> None:
+    def _on_engine_failed(self, gen: int, err_msg: str) -> None:
+        if self._closing or gen != self._start_gen:
+            return
         self.is_loading = False
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -1268,23 +1601,29 @@ class ApolloConsoleWindow(QMainWindow):
         self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_RED}; font-weight: bold;")
         self.lbl_telemetry.setText(f"ERROR: {err_msg}")
 
-    def stop_engine(self) -> None:
+    def stop_engine(self) -> bool:
+        """Stop active router & unload model safely. Returns False if worker is still alive."""
         if self.router is not None:
-            self.router.stop()
+            stopped = self.router.stop()
+            if not stopped:
+                self.lbl_status_dot.setText("◐ STOPPING")
+                self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+                return False
             self.router = None
         if self.processor is not None:
             self.processor.unload()
             self.processor = None
         self.btn_stop.setEnabled(False)
-        if not self.is_loading:
+        if not self.is_loading and not self._closing:
             self.lbl_status_dot.setText("○ STOPPED")
             self.lbl_status_dot.setStyleSheet(f"color: {TEXT_MUTED}; font-weight: bold;")
             self.lbl_telemetry.setText(
-                "YRAAE // STOPPED  |  GPU: --ms (RTF --)  |  BUF: 0.00s  |  VRAM: --MB  |  XRUN: 0"
+                "YRAAE // STOPPED  |  PROC: --ms (RTF --)  |  BUF: 0.00s  |  VRAM: --MB  |  XRUN: 0"
             )
         self.spectrum.clear_trace()
         self.meter_in.set_levels(-99.0, -99.0)
         self.meter_out.set_levels(-99.0, -99.0)
+        return True
 
     # ------------------------------------------------------------------ Media Transport Handlers
     def _on_seek_slider_moved(self, val: int) -> None:
@@ -1349,7 +1688,7 @@ class ApolloConsoleWindow(QMainWindow):
         if self.router.worker_error is not None:
             err = f"{type(self.router.worker_error).__name__}: {self.router.worker_error}"
             self.stop_engine()
-            self._on_engine_failed(err)
+            self._on_engine_failed(self._start_gen, err)
             return
 
         st = self.processor.stats
@@ -1382,8 +1721,35 @@ class ApolloConsoleWindow(QMainWindow):
             bypass=self.router.bypass,
         )
 
+    def _finish_deferred_close(self) -> None:
+        self._deferred_close_ready = True
+        self.close()
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._collect_and_save_config()
+        self._closing = True
+        self._auto_start_timer.stop()
+        self.ui_timer.stop()
+        self._flush_config_save()
+
+        if (
+            not self._deferred_close_ready
+            and self.start_worker is not None
+            and self.start_worker.isRunning()
+        ):
+            if self._start_cancel is not None:
+                self._start_cancel.set()
+            self._start_gen += 1
+            self.btn_start.setEnabled(False)
+            self.btn_stop.setEnabled(False)
+            self.lbl_status_dot.setText("◐ CLOSING")
+            self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+            self.lbl_telemetry.setText("Waiting for model loader to cancel cleanly before exit...")
+            if not self._close_hooked:
+                self._close_hooked = True
+                self.start_worker.finished.connect(self._finish_deferred_close)
+            event.ignore()
+            return
+
         self.media_ctrl.stop()
         self.stop_engine()
         super().closeEvent(event)

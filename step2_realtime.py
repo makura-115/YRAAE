@@ -12,7 +12,12 @@ import numpy as np
 import torch
 
 from src.audio_io import load_audio, save_wav, simulate_youtube_compression
-from src.audio_router import RealtimeAudioRouter, get_wasapi_devices, resolve_device
+from src.audio_router import (
+    RealtimeAudioRouter,
+    check_audio_device_format,
+    get_wasapi_devices,
+    resolve_device,
+)
 from src.realtime_engine import (
     CROSSOVER_STEPS_HZ,
     PRESETS,
@@ -48,8 +53,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default="universal",
-        help="Apollo checkpoint: 'universal' (apollo_model_uni.ckpt, 384-dim), 'official' (JusperLee/Apollo, 256-dim), or local path",
+        default="official",
+        help="Apollo checkpoint: 'official' (JusperLee/Apollo, 256-dim, default), 'universal' (384-dim), or local path",
     )
     parser.add_argument(
         "--mode",
@@ -175,142 +180,144 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         crossover_hz=args.crossover_hz,
         checkpoint=args.model,
     )
-    load_sec = processor.load()
-    print(
-        f"Model loaded ({processor.model_meta.get('feature_dim', '?')}-dim) & warmed up "
-        f"in {load_sec:.2f} s (VRAM: {processor.stats.peak_vram_mb:.1f} MB)"
-    )
+    try:
+        load_sec = processor.load()
+        print(
+            f"Model loaded ({processor.model_meta.get('feature_dim', '?')}-dim) & warmed up "
+            f"in {load_sec:.2f} s (VRAM: {processor.stats.peak_vram_mb:.1f} MB)"
+        )
 
-    interleaved = np.ascontiguousarray(audio.T, dtype=np.float32)  # [T, 2]
-    feed_block = 512  # simulate real 512-sample WASAPI callbacks (~10.7 ms)
+        interleaved = np.ascontiguousarray(audio.T, dtype=np.float32)  # [T, 2]
+        feed_block = 512  # simulate real 512-sample WASAPI callbacks (~10.7 ms)
 
-    dry_chunks = []
-    wet_chunks = []
+        dry_chunks = []
+        wet_chunks = []
 
-    t_start = time.perf_counter()
-    for pos in range(0, orig_len, feed_block):
-        frame = interleaved[pos : pos + feed_block]
-        for d_hop, w_hop in processor.push_and_process(frame):
+        t_start = time.perf_counter()
+        for pos in range(0, orig_len, feed_block):
+            frame = interleaved[pos : pos + feed_block]
+            for d_hop, w_hop in processor.push_and_process(frame):
+                dry_chunks.append(d_hop)
+                wet_chunks.append(w_hop)
+
+        for d_hop, w_hop in processor.flush():
             dry_chunks.append(d_hop)
             wet_chunks.append(w_hop)
+        total_wall = time.perf_counter() - t_start
 
-    for d_hop, w_hop in processor.flush():
-        dry_chunks.append(d_hop)
-        wet_chunks.append(w_hop)
-    total_wall = time.perf_counter() - t_start
+        dry_stream = np.concatenate(dry_chunks, axis=0)[:orig_len]
+        wet_stream = np.concatenate(wet_chunks, axis=0)[:orig_len]
 
-    dry_stream = np.concatenate(dry_chunks, axis=0)[:orig_len]
-    wet_stream = np.concatenate(wet_chunks, axis=0)[:orig_len]
+        # Diagnostic 1: Dry stream exactness (should be bit-identical to original input!)
+        dry_max_err = float(np.max(np.abs(dry_stream - interleaved)))
 
-    # Diagnostic 1: Dry stream exactness (should be bit-identical to original input!)
-    dry_max_err = float(np.max(np.abs(dry_stream - interleaved)))
+        # Diagnostic 2: Dry vs Wet cross-correlation lag (should be 0 samples!)
+        seg_len = min(orig_len, sr * 5)
+        d_mono = dry_stream[:seg_len].mean(axis=1)
+        w_mono = wet_stream[:seg_len].mean(axis=1)
+        max_lag = 128
+        corrs = []
+        for lag in range(-max_lag, max_lag + 1):
+            if lag < 0:
+                c = float(np.dot(d_mono[-lag:], w_mono[: seg_len + lag]))
+            elif lag > 0:
+                c = float(np.dot(d_mono[: seg_len - lag], w_mono[lag:]))
+            else:
+                c = float(np.dot(d_mono, w_mono))
+            corrs.append((lag, c))
+        best_lag, _ = max(corrs, key=lambda x: x[1])
 
-    # Diagnostic 2: Dry vs Wet cross-correlation lag (should be 0 samples!)
-    seg_len = min(orig_len, sr * 5)
-    d_mono = dry_stream[:seg_len].mean(axis=1)
-    w_mono = wet_stream[:seg_len].mean(axis=1)
-    max_lag = 128
-    corrs = []
-    for lag in range(-max_lag, max_lag + 1):
-        if lag < 0:
-            c = float(np.dot(d_mono[-lag:], w_mono[: seg_len + lag]))
-        elif lag > 0:
-            c = float(np.dot(d_mono[: seg_len - lag], w_mono[lag:]))
-        else:
-            c = float(np.dot(d_mono, w_mono))
-        corrs.append((lag, c))
-    best_lag, _ = max(corrs, key=lambda x: x[1])
+        # Diagnostic 3: Seam continuity check around hop boundaries
+        hop = processor.hop_samples
+        diff_wet = np.abs(np.diff(wet_stream, axis=0))
+        boundary_peaks = []
+        interior_peaks = []
+        for b in range(hop, orig_len - hop, hop):
+            boundary_peaks.append(float(np.max(diff_wet[max(0, b - 4) : min(len(diff_wet), b + 4)])))
+            interior_peaks.append(float(np.max(diff_wet[b + 200 : b + hop - 200])))
+        seam_ratio = (
+            (max(boundary_peaks) / max(np.median(interior_peaks), 1e-6))
+            if boundary_peaks and interior_peaks
+            else 0.0
+        )
 
-    # Diagnostic 3: Seam continuity check around hop boundaries
-    hop = processor.hop_samples
-    diff_wet = np.abs(np.diff(wet_stream, axis=0))
-    boundary_peaks = []
-    interior_peaks = []
-    for b in range(hop, orig_len - hop, hop):
-        boundary_peaks.append(float(np.max(diff_wet[max(0, b - 4) : min(len(diff_wet), b + 4)])))
-        interior_peaks.append(float(np.max(diff_wet[b + 200 : b + hop - 200])))
-    seam_ratio = (
-        (max(boundary_peaks) / max(np.median(interior_peaks), 1e-6))
-        if boundary_peaks and interior_peaks
-        else 0.0
-    )
+        out_dir = args.sim_out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        save_wav(out_dir / "01_stream_dry.wav", dry_stream.T, sr)
+        save_wav(out_dir / "02_stream_wet_apollo.wav", wet_stream.T, sr)
 
-    out_dir = args.sim_out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    save_wav(out_dir / "01_stream_dry.wav", dry_stream.T, sr)
-    save_wav(out_dir / "02_stream_wet_apollo.wav", wet_stream.T, sr)
-
-    print("\n--- Streaming Diagnostics ---")
-    print(f"  Chunks processed   : {processor.stats.chunks_processed}")
-    print(f"  Avg chunk infer    : {processor.stats.avg_infer_ms:.1f} ms / {preset.hop_sec * 1000:.0f} ms hop")
-    print(f"  Steady-state RTF   : {(processor.stats.avg_infer_ms / 1000.0) / preset.hop_sec:.4f} "
-          f"({preset.hop_sec / max(processor.stats.avg_infer_ms / 1000.0, 1e-6):.2f}x real-time)")
-    print(f"  Total wall time    : {total_wall:.2f} s for {duration_sec:.2f} s audio")
-    print(f"  Peak VRAM          : {processor.stats.peak_vram_mb:.1f} MB")
-    print(f"  Dry bit-exact err  : {dry_max_err:.2e}  (expected ~0.0)")
-    print(f"  Dry<->Wet sync lag : {best_lag} samples  (expected 0)")
-    print(f"  Seam click ratio   : {seam_ratio:.2f}x interior median  (expected <= 1.2x)")
-    print(f"  Saved WAVs         : {out_dir.resolve()}")
-    processor.unload()
+        print("\n--- Streaming Diagnostics ---")
+        print(f"  Chunks processed   : {processor.stats.chunks_processed}")
+        print(f"  Avg chunk infer    : {processor.stats.avg_infer_ms:.1f} ms / {preset.hop_sec * 1000:.0f} ms hop")
+        print(f"  Steady-state RTF   : {(processor.stats.avg_infer_ms / 1000.0) / preset.hop_sec:.4f} "
+              f"({preset.hop_sec / max(processor.stats.avg_infer_ms / 1000.0, 1e-6):.2f}x real-time)")
+        print(f"  Total wall time    : {total_wall:.2f} s for {duration_sec:.2f} s audio")
+        print(f"  Peak VRAM          : {processor.stats.peak_vram_mb:.1f} MB")
+        print(f"  Dry bit-exact err  : {dry_max_err:.2e}  (expected ~0.0)")
+        print(f"  Dry<->Wet sync lag : {best_lag} samples  (expected 0)")
+        print(f"  Seam click ratio   : {seam_ratio:.2f}x interior median  (expected <= 1.2x)")
+        print(f"  Saved WAVs         : {out_dir.resolve()}")
+    finally:
+        processor.unload()
 
 
 def run_live(args: argparse.Namespace) -> None:
     preset = PRESETS[args.preset]
-    in_dev = resolve_device(args.input_device, is_input=True)
+    in_dev = resolve_device(args.input_device, is_input=True, allow_fallback_input=False)
     out_dev = resolve_device(args.output_device, is_input=False)
+    check_audio_device_format(in_dev, out_dev, args.sr, channels=2)
+
+    actual_cuda = torch.cuda.is_available()
+    actual_fp16 = (not args.fp32) and actual_cuda
+    device_label = torch.cuda.get_device_name(0) if actual_cuda else "CPU (CUDA unavailable)"
 
     print("=" * 78)
-    print("YouTube Real-Time AI Audio Enhancer (Step 2 - Apollo FP16 / DSEE Mode)")
+    print("YRAAE - YouTube Real-Time AI Audio Enhancer (CLI Mode)")
     print("=" * 78)
     print(f"  Input  (Capture) : [{in_dev.index}] {in_dev.name} ({in_dev.default_samplerate} Hz)")
     print(f"  Output (DAC)     : [{out_dev.index}] {out_dev.name} ({out_dev.default_samplerate} Hz)")
     print(f"  Model            : {args.model} | Mode: {args.mode} ({int(args.crossover_hz)} Hz)")
     print(f"  Stream SR        : {args.sr} Hz (Stereo)")
     print(f"  Preset           : {preset.name} ({preset.description})")
-    print(f"  Precision        : {'FP32' if args.fp32 else 'FP16'} | GPU: "
-          f"{torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}")
+    print(f"  Precision        : {'FP16' if actual_fp16 else 'FP32'} | Device: {device_label}")
     print("=" * 78)
 
-    if "CABLE" not in in_dev.name.upper() and "VB-AUDIO" not in in_dev.name.upper() and args.input_device is None:
-        print("[WARNING] VB-Cable ('CABLE Output') was not found; using default input device.")
-        print("          To avoid mic feedback, install VB-Cable or pass --input-device explicitly.")
-
-    print("Loading Apollo model & warming up CUDA kernels...")
+    print("Loading Apollo model & warming up kernels...")
     processor = StreamingApolloProcessor(
         io_sr=args.sr,
         channels=2,
         preset=preset,
-        use_fp16=not args.fp32,
+        use_fp16=actual_fp16,
         restore_mode=args.mode,
         crossover_hz=args.crossover_hz,
         checkpoint=args.model,
     )
-    load_sec = processor.load()
-    fdim = processor.model_meta.get("feature_dim", "?")
-    print(f"Ready in {load_sec:.2f} s! (Apollo {fdim}-dim, VRAM: {processor.stats.peak_vram_mb:.1f} MB)\n")
-
-    print("Controls:")
-    print("  [Space] or [B] : Instant ON / OFF (Time-aligned Bypass A/B Compare)")
-    print("  [+] / [-]      : Wet Mix +10% / -10%")
-    print("  [M]            : Cycle Mode: Additive (DSEE非破壊) -> Crossover (高域置換) -> Full (全帯域)")
-    print("  [[] / []]      : Shift Crossover Freq (6k / 8k / 10k / 12k / 14k / 16k / 18k Hz)")
-    print("  [Q]            : Quit\n")
-
-    router = RealtimeAudioRouter(
-        processor=processor,
-        input_device=in_dev,
-        output_device=out_dev,
-        wet_mix=args.wet_mix,
-        bypass=False,
-    )
-    router.start()
-
+    router = None
     try:
+        load_sec = processor.load()
+        fdim = processor.model_meta.get("feature_dim", "?")
+        print(f"Ready in {load_sec:.2f} s! (Apollo {fdim}-dim, VRAM: {processor.stats.peak_vram_mb:.1f} MB)\n")
+
+        print("Controls:")
+        print("  [Space] or [B] : Instant ON / OFF (Time-aligned Bypass A/B Compare)")
+        print("  [+] / [-]      : Wet Mix +10% / -10%")
+        print("  [M]            : Cycle Mode: Additive (DSEE非破壊) -> Crossover (高域置換) -> Full (全帯域)")
+        print("  [[] / []]      : Shift Crossover Freq (6k / 8k / 10k / 12k / 14k / 16k / 18k Hz)")
+        print("  [Q]            : Quit\n")
+
+        router = RealtimeAudioRouter(
+            processor=processor,
+            input_device=in_dev,
+            output_device=out_dev,
+            wet_mix=args.wet_mix,
+            bypass=False,
+        )
+        router.start()
+
         while True:
             if router.worker_error is not None:
                 raise router.worker_error
 
-            # Non-blocking keyboard handling on Windows console
             while msvcrt.kbhit():
                 ch = msvcrt.getwch()
                 if ch in (" ", "b", "B"):
@@ -345,7 +352,7 @@ def run_live(args: argparse.Namespace) -> None:
             line = (
                 f"\r[{mode:<13}] [{rmode}] "
                 f"In:{router.input_peak_db:5.1f}dB Out:{router.output_peak_db:5.1f}dB | "
-                f"GPU:{state:<18} | "
+                f"PROC:{state:<18} | "
                 f"Buf:{router.buffered_output_sec:4.2f}s | "
                 f"Xr:{router.out_ring.underrun_count}"
             )
@@ -355,8 +362,13 @@ def run_live(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         print("\nStopping real-time engine...")
     finally:
-        router.stop()
-        processor.unload()
+        stopped = True
+        if router is not None:
+            stopped = router.stop()
+        if stopped:
+            processor.unload()
+        else:
+            print("[WARN] Worker thread did not stop within timeout; skipping unsafe unload.")
         print("Stopped cleanly.")
 
 
