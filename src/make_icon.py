@@ -1,4 +1,4 @@
-"""Generate a crisp multi-resolution terminal/spectrum icon (assets/apollo_sr.ico & .png)."""
+"""Generate a crisp multi-resolution terminal/spectrum icon (assets/yraae.ico & assets/yraae.png)."""
 
 from __future__ import annotations
 

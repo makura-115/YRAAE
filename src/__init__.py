@@ -1,1 +1,1 @@
-"""Step 1 offline evaluation toolkit for YouTube AI Audio Super-Resolution."""
+"""YRAAE (YouTube Real-Time AI Audio Enhancer) core package."""

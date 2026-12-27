@@ -47,8 +47,6 @@ def load_audio(
             start_sec=start_sec,
             duration_sec=duration_sec,
         )
-        if target_sr is not None:
-            return audio, sr
 
     if target_sr is not None and sr != target_sr:
         audio = resample_audio(audio, sr, target_sr)

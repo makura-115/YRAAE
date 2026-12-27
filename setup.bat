@@ -20,18 +20,27 @@ if not defined PY_CMD (
     python -c "import struct,sys; sys.exit(0 if (3,11)<=sys.version_info<(3,14) and struct.calcsize('P')==8 else 1)" >nul 2>&1
     if not errorlevel 1 set "PY_CMD=python"
 )
+set "PY_EXE="
 if not defined PY_CMD (
+    for %%D in (Python313 Python312 Python311) do (
+        if not defined PY_EXE if exist "%LOCALAPPDATA%\Programs\Python\%%D\python.exe" (
+            "%LOCALAPPDATA%\Programs\Python\%%D\python.exe" -c "import struct,sys; sys.exit(0 if (3,11)<=sys.version_info<(3,14) and struct.calcsize('P')==8 else 1)" >nul 2>&1
+            if not errorlevel 1 set "PY_EXE=%LOCALAPPDATA%\Programs\Python\%%D\python.exe"
+        )
+    )
+)
+if not defined PY_CMD if not defined PY_EXE (
     echo [ERROR] 64-bit Python 3.11 - 3.13 was not found.
     echo         Please install Python 3.13 x64 from https://www.python.org/downloads/windows/
     pause
     exit /b 1
 )
-echo [1/7] Using Python: %PY_CMD%
+if defined PY_CMD (echo [1/7] Using Python: %PY_CMD%) else (echo [1/7] Using Python: %PY_EXE%)
 
 REM 2. Create virtual environment
 if not exist ".venv\Scripts\python.exe" (
     echo [2/7] Creating virtual environment .venv...
-    %PY_CMD% -m venv .venv
+    if defined PY_CMD (%PY_CMD% -m venv .venv) else ("%PY_EXE%" -m venv .venv)
     if errorlevel 1 goto :fail
 ) else (
     echo [2/7] Virtual environment .venv already exists.

@@ -162,20 +162,22 @@ def run_file_simulation(args: argparse.Namespace) -> None:
     orig_len = audio.shape[1]
     duration_sec = orig_len / sr
 
+    actual_fp16 = (not args.fp32) and torch.cuda.is_available()
+
     print("=" * 78)
     print(f"Step 2 Streaming Verification (File Simulation)")
     print(f"  File   : {args.simulate_file} ({duration_sec:.2f} s @ {sr} Hz, 2ch)")
     print(f"  Model  : {args.model} | Mode: {args.mode} (Crossover: {int(args.crossover_hz)} Hz)")
     print(f"  Preset : {preset.name} -> hop={preset.hop_sec}s, overlap={preset.overlap_sec}s, "
           f"pad_L={preset.pad_left_sec}s, pad_R={preset.pad_right_sec}s (win={preset.total_window_sec:.2f}s)")
-    print(f"  Precision: {'FP32' if args.fp32 else 'FP16'}")
+    print(f"  Precision: {'FP16' if actual_fp16 else 'FP32'}")
     print("=" * 78)
 
     processor = StreamingApolloProcessor(
         io_sr=sr,
         channels=2,
         preset=preset,
-        use_fp16=not args.fp32,
+        use_fp16=actual_fp16,
         restore_mode=args.mode,
         crossover_hz=args.crossover_hz,
         checkpoint=args.model,
@@ -211,32 +213,59 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         # Diagnostic 1: Dry stream exactness (should be bit-identical to original input!)
         dry_max_err = float(np.max(np.abs(dry_stream - interleaved)))
 
-        # Diagnostic 2: Dry vs Wet cross-correlation lag (should be 0 samples!)
+        # Diagnostic 2: Per-channel normalized Dry vs Wet cross-correlation lag (should be 0 samples!)
         seg_len = min(orig_len, sr * 5)
-        d_mono = dry_stream[:seg_len].mean(axis=1)
-        w_mono = wet_stream[:seg_len].mean(axis=1)
         max_lag = 128
-        corrs = []
-        for lag in range(-max_lag, max_lag + 1):
-            if lag < 0:
-                c = float(np.dot(d_mono[-lag:], w_mono[: seg_len + lag]))
-            elif lag > 0:
-                c = float(np.dot(d_mono[: seg_len - lag], w_mono[lag:]))
-            else:
-                c = float(np.dot(d_mono, w_mono))
-            corrs.append((lag, c))
-        best_lag, _ = max(corrs, key=lambda x: x[1])
+        d_seg = dry_stream[:seg_len].astype(np.float64)
+        w_seg = wet_stream[:seg_len].astype(np.float64)
+        d_rms = float(np.sqrt(np.mean(d_seg * d_seg))) if seg_len > 0 else 0.0
+        w_rms = float(np.sqrt(np.mean(w_seg * w_seg))) if seg_len > 0 else 0.0
+        if seg_len <= max_lag * 2 or d_rms < 1e-6 or w_rms < 1e-6:
+            lag_report = "N/A (silence or too short)"
+        else:
+            ch_lags = []
+            for ch in range(d_seg.shape[1]):
+                dc = d_seg[:, ch]
+                wc = w_seg[:, ch]
+                corrs = []
+                for lag in range(-max_lag, max_lag + 1):
+                    if lag < 0:
+                        a, b = dc[-lag:], wc[: seg_len + lag]
+                    elif lag > 0:
+                        a, b = dc[: seg_len - lag], wc[lag:]
+                    else:
+                        a, b = dc, wc
+                    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+                    c = float(np.dot(a, b) / denom) if denom > 1e-12 else 0.0
+                    corrs.append((lag, c))
+                ch_lags.append(max(corrs, key=lambda x: x[1])[0])
+            lag_report = (
+                f"{ch_lags[0]} samples (L={ch_lags[0]}, R={ch_lags[1]})"
+                if len(ch_lags) >= 2
+                else f"{ch_lags[0]} samples"
+            )
 
-        # Diagnostic 3: Seam continuity check around hop boundaries
+        # Diagnostic 3: Equal-length window seam continuity check around hop boundaries
         hop = processor.hop_samples
         diff_wet = np.abs(np.diff(wet_stream, axis=0))
+        win_len = 8
         boundary_peaks = []
         interior_peaks = []
         for b in range(hop, orig_len - hop, hop):
-            boundary_peaks.append(float(np.max(diff_wet[max(0, b - 4) : min(len(diff_wet), b + 4)])))
-            interior_peaks.append(float(np.max(diff_wet[b + 200 : b + hop - 200])))
+            lo = max(0, b - win_len // 2)
+            hi = min(len(diff_wet), lo + win_len)
+            if hi > lo:
+                boundary_peaks.append(float(np.max(diff_wet[lo:hi])))
+            # Sample equal-length 8-sample windows across the hop interior
+            int_lo = b + 200
+            int_hi = min(len(diff_wet), b + hop - 200)
+            if int_hi - int_lo >= win_len:
+                n_w = (int_hi - int_lo) // win_len
+                reshaped = diff_wet[int_lo : int_lo + n_w * win_len].reshape(n_w, win_len, -1)
+                win_maxes = np.max(reshaped, axis=(1, 2))
+                interior_peaks.append(float(np.percentile(win_maxes, 95)))
         seam_ratio = (
-            (max(boundary_peaks) / max(np.median(interior_peaks), 1e-6))
+            (max(boundary_peaks) / max(float(np.median(interior_peaks)), 1e-6))
             if boundary_peaks and interior_peaks
             else 0.0
         )
@@ -254,8 +283,8 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         print(f"  Total wall time    : {total_wall:.2f} s for {duration_sec:.2f} s audio")
         print(f"  Peak VRAM          : {processor.stats.peak_vram_mb:.1f} MB")
         print(f"  Dry bit-exact err  : {dry_max_err:.2e}  (expected ~0.0)")
-        print(f"  Dry<->Wet sync lag : {best_lag} samples  (expected 0)")
-        print(f"  Seam click ratio   : {seam_ratio:.2f}x interior median  (expected <= 1.2x)")
+        print(f"  Dry<->Wet sync lag : {lag_report}  (expected 0)")
+        print(f"  Seam click ratio   : {seam_ratio:.2f}x interior 8-sample p95  (expected <= 1.2x)")
         print(f"  Saved WAVs         : {out_dir.resolve()}")
     finally:
         processor.unload()
@@ -317,6 +346,10 @@ def run_live(args: argparse.Namespace) -> None:
         while True:
             if router.worker_error is not None:
                 raise router.worker_error
+            if router.callback_error is not None:
+                raise router.callback_error
+            if router.stream_unexpected_stop:
+                raise RuntimeError("Audio stream stopped unexpectedly (e.g., audio device disconnected).")
 
             while msvcrt.kbhit():
                 ch = msvcrt.getwch()
@@ -349,12 +382,17 @@ def run_live(args: argparse.Namespace) -> None:
                 rmode = "Full   "
             st = processor.stats
             state = "IDLE(無音)" if st.is_silent else f"{st.avg_infer_ms:4.0f}ms (RTF {st.last_rtf:.2f})"
+            total_xr = (
+                router.out_ring.underrun_count
+                + router.host_input_overflows
+                + router.host_output_underflows
+            )
             line = (
                 f"\r[{mode:<13}] [{rmode}] "
                 f"In:{router.input_peak_db:5.1f}dB Out:{router.output_peak_db:5.1f}dB | "
                 f"PROC:{state:<18} | "
                 f"Buf:{router.buffered_output_sec:4.2f}s | "
-                f"Xr:{router.out_ring.underrun_count}"
+                f"Xr:{total_xr}"
             )
             sys.stdout.write(line + "   ")
             sys.stdout.flush()

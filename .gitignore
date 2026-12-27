@@ -16,10 +16,16 @@ weights/
 *.safetensors
 *.onnx
 
-# Local audio files, test outputs & user-specific settings
+# Local audio files, test outputs, logs & user-specific settings
 inputs/
 outputs/
+logs/
 config.json
+.env
+.env.*
+!.env.example
+*.log
+*.dmp
 *.wav
 *.flac
 *.mp3

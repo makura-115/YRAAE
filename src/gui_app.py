@@ -47,7 +47,7 @@ from src.audio_router import (
     is_virtual_cable_input,
 )
 from src.dsp_effects import DSPFinishChain, DSPParams
-from src.media_controller import MediaState, WindowsMediaController
+from src.media_controller import MediaState, WindowsMediaController, format_media_source_label
 from src.realtime_engine import PRESETS, RESTORE_MODES, StreamingApolloProcessor
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -641,9 +641,9 @@ class DualSpectrumWidget(QWidget):
 
         # Legend (well spaced for HiDPI scaling)
         p.setPen(QPen(QColor(ACCENT_AMBER)))
-        p.drawText(ml + 8, mt + 13, "-- DRY (YouTube)")
+        p.drawText(ml + 8, mt + 13, "-- DRY (Input)")
         p.setPen(QPen(QColor(ACCENT_GREEN if not self.bypass else TEXT_MUTED)))
-        p.drawText(ml + 160, mt + 13, "-- WET (Apollo+DSP)")
+        p.drawText(ml + 145, mt + 13, "-- MIX (Apollo+DSP, pre-vol)")
         p.end()
 
 
@@ -733,7 +733,7 @@ class SeekSlider(QSlider):
         return float(np.clip(x / w, 0.0, 1.0))
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and self.duration_sec > 0.0:
+        if self.isEnabled() and event.button() == Qt.LeftButton and self.duration_sec > 0.0:
             self.is_dragging = True
             ratio = self._x_to_ratio(event.position().x())
             self.setValue(int(round(ratio * self.maximum())))
@@ -742,7 +742,7 @@ class SeekSlider(QSlider):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self.is_dragging and self.duration_sec > 0.0:
+        if self.isEnabled() and self.is_dragging and self.duration_sec > 0.0:
             ratio = self._x_to_ratio(event.position().x())
             self.setValue(int(round(ratio * self.maximum())))
             event.accept()
@@ -752,7 +752,7 @@ class SeekSlider(QSlider):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self.is_dragging and event.button() == Qt.LeftButton:
             self.is_dragging = False
-            if self.duration_sec > 0.0:
+            if self.isEnabled() and self.duration_sec > 0.0:
                 ratio = self._x_to_ratio(event.position().x())
                 self.setValue(int(round(ratio * self.maximum())))
                 self.seek_requested.emit(ratio * self.duration_sec)
@@ -814,6 +814,8 @@ class ApolloConsoleWindow(QMainWindow):
 
         self.media_ctrl = WindowsMediaController(poll_interval_sec=0.4)
         self.media_ctrl.start()
+        self._last_media_style_key: str = ""
+        self._last_media_gen: int = 0
         self.bypass = False
         self.muted = bool(self.cfg["muted"])
         self.is_loading = False
@@ -902,9 +904,9 @@ class ApolloConsoleWindow(QMainWindow):
 
         media_top = QHBoxLayout()
         media_top.setSpacing(10)
-        self.lbl_media_hdr = QLabel("== [ MEDIA // YOUTUBE ] ==")
+        self.lbl_media_hdr = QLabel("== [ MEDIA // SMTC ] ==")
         self.lbl_media_hdr.setObjectName("SectionTitle")
-        self.lbl_media_track = QLabel("○ NO ACTIVE MEDIA  (YouTubeを再生すると自動連携)")
+        self.lbl_media_track = QLabel("○ NO ACTIVE MEDIA  (YouTube等を再生すると自動連携)")
         self.lbl_media_track.setObjectName("MutedLabel")
         self.lbl_media_track.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         media_top.addWidget(self.lbl_media_hdr)
@@ -941,32 +943,32 @@ class ApolloConsoleWindow(QMainWindow):
         self.btn_prev.setObjectName("TransportBtn")
         self.btn_prev.setCursor(Qt.PointingHandCursor)
         self.btn_prev.setToolTip("前の曲")
-        self.btn_prev.clicked.connect(lambda: self.media_ctrl.skip_previous())
+        self.btn_prev.clicked.connect(lambda: self.media_ctrl.skip_previous(self._last_media_gen))
 
         self.btn_rew = QPushButton("[-5s]")
         self.btn_rew.setObjectName("TransportBtn")
         self.btn_rew.setCursor(Qt.PointingHandCursor)
         self.btn_rew.setToolTip("5秒戻す (←キー)")
-        self.btn_rew.clicked.connect(lambda: self.media_ctrl.seek_relative(-5.0))
+        self.btn_rew.clicked.connect(lambda: self.media_ctrl.seek_relative(-5.0, self._last_media_gen))
 
         self.btn_play_pause = QPushButton("[ ▶ PLAY ]")
         self.btn_play_pause.setObjectName("PlayBtn")
         self.btn_play_pause.setCursor(Qt.PointingHandCursor)
         self.btn_play_pause.setFixedWidth(104)
         self.btn_play_pause.setToolTip("再生 / 一時停止 (K / Pキー)")
-        self.btn_play_pause.clicked.connect(lambda: self.media_ctrl.toggle_play_pause())
+        self.btn_play_pause.clicked.connect(lambda: self.media_ctrl.toggle_play_pause(self._last_media_gen))
 
         self.btn_fwd = QPushButton("[+5s]")
         self.btn_fwd.setObjectName("TransportBtn")
         self.btn_fwd.setCursor(Qt.PointingHandCursor)
         self.btn_fwd.setToolTip("5秒進める (→キー)")
-        self.btn_fwd.clicked.connect(lambda: self.media_ctrl.seek_relative(5.0))
+        self.btn_fwd.clicked.connect(lambda: self.media_ctrl.seek_relative(5.0, self._last_media_gen))
 
         self.btn_next = QPushButton("[▶|]")
         self.btn_next.setObjectName("TransportBtn")
         self.btn_next.setCursor(Qt.PointingHandCursor)
         self.btn_next.setToolTip("次の曲")
-        self.btn_next.clicked.connect(lambda: self.media_ctrl.skip_next())
+        self.btn_next.clicked.connect(lambda: self.media_ctrl.skip_next(self._last_media_gen))
 
         seek_row = QHBoxLayout()
         seek_row.setSpacing(6)
@@ -1195,10 +1197,10 @@ class ApolloConsoleWindow(QMainWindow):
         QShortcut(QKeySequence("+"), self, lambda: self.sld_wet.setValue(min(100, self.sld_wet.value() + 5)))
         QShortcut(QKeySequence("="), self, lambda: self.sld_wet.setValue(min(100, self.sld_wet.value() + 5)))
         QShortcut(QKeySequence("-"), self, lambda: self.sld_wet.setValue(max(0, self.sld_wet.value() - 5)))
-        QShortcut(QKeySequence("K"), self, lambda: self.media_ctrl.toggle_play_pause())
-        QShortcut(QKeySequence("P"), self, lambda: self.media_ctrl.toggle_play_pause())
-        QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.media_ctrl.seek_relative(-5.0))
-        QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.media_ctrl.seek_relative(5.0))
+        QShortcut(QKeySequence("K"), self, lambda: self.media_ctrl.toggle_play_pause(self._last_media_gen))
+        QShortcut(QKeySequence("P"), self, lambda: self.media_ctrl.toggle_play_pause(self._last_media_gen))
+        QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.media_ctrl.seek_relative(-5.0, self._last_media_gen))
+        QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.media_ctrl.seek_relative(5.0, self._last_media_gen))
         QShortcut(QKeySequence(Qt.Key_Up), self, lambda: self.sld_volume.setValue(min(100, self.sld_volume.value() + 5)))
         QShortcut(QKeySequence(Qt.Key_Down), self, lambda: self.sld_volume.setValue(max(0, self.sld_volume.value() - 5)))
 
@@ -1746,13 +1748,20 @@ class ApolloConsoleWindow(QMainWindow):
             self.lbl_media_pos.setText(_fmt_time(preview_sec))
 
     def _on_seek_requested(self, target_sec: float) -> None:
-        self.lbl_media_pos.setText(_fmt_time(target_sec))
-        self.media_ctrl.seek_seconds(target_sec)
+        if self.media_ctrl.seek_seconds(target_sec, expected_gen=self._last_media_gen):
+            self.lbl_media_pos.setText(_fmt_time(target_sec))
+
+    def _set_media_track_style(self, key: str, css: str) -> None:
+        if self._last_media_style_key != key:
+            self._last_media_style_key = key
+            self.lbl_media_track.setStyleSheet(css)
 
     def _update_media_bar(self, st: MediaState) -> None:
+        self._last_media_gen = st.session_gen
         if not st.connected:
-            self.lbl_media_track.setText("○ NO ACTIVE MEDIA  (YouTubeを再生すると自動連携)")
-            self.lbl_media_track.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
+            self.lbl_media_hdr.setText("== [ MEDIA // SMTC ] ==")
+            self.lbl_media_track.setText("○ NO ACTIVE MEDIA  (YouTube等を再生すると自動連携)")
+            self._set_media_track_style("disconnected", f"color: {TEXT_MUTED}; background: transparent;")
             self.btn_play_pause.setText("[ ▶ PLAY ]")
             self.sld_seek.duration_sec = 0.0
             if not self.sld_seek.is_dragging:
@@ -1764,22 +1773,31 @@ class ApolloConsoleWindow(QMainWindow):
             self.sld_seek.setEnabled(False)
             return
 
+        src_tag = format_media_source_label(st.app_id)
+        self.lbl_media_hdr.setText(f"== [ MEDIA // {src_tag} ] ==")
+
         icon = "▶" if st.is_playing else "❚❚"
         col = ACCENT_GREEN if st.is_playing else ACCENT_AMBER
         label = st.title if st.title else "(Untitled Media)"
         if st.artist:
             label = f"{label}  —  {st.artist}"
+        if abs(st.playback_rate - 1.0) >= 0.02:
+            label = f"{label}  [{st.playback_rate:.2g}x]"
         self.lbl_media_track.setText(f"{icon} {label}")
-        self.lbl_media_track.setStyleSheet(f"color: {col}; font-weight: bold; background: transparent;")
+        self._set_media_track_style(
+            "playing" if st.is_playing else "paused",
+            f"color: {col}; font-weight: bold; background: transparent;",
+        )
         self.btn_play_pause.setText("[ ❚❚ PAUSE ]" if st.is_playing else "[ ▶ PLAY ]")
 
-        self.btn_play_pause.setEnabled(True)
-        self.btn_prev.setEnabled(True)
-        self.btn_next.setEnabled(True)
+        self.btn_play_pause.setEnabled(bool(st.can_play_pause))
+        self.btn_prev.setEnabled(bool(st.can_prev))
+        self.btn_next.setEnabled(bool(st.can_next))
         has_dur = st.duration_sec > 0.0
-        self.btn_rew.setEnabled(has_dur)
-        self.btn_fwd.setEnabled(has_dur)
-        self.sld_seek.setEnabled(has_dur)
+        can_seek_now = bool(st.can_seek) and has_dur
+        self.btn_rew.setEnabled(can_seek_now)
+        self.btn_fwd.setEnabled(can_seek_now)
+        self.sld_seek.setEnabled(can_seek_now)
         self.sld_seek.duration_sec = st.duration_sec
 
         pos = st.interpolated_position()
