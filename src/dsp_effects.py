@@ -14,7 +14,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import butter, cheby2, sosfilt
+from scipy.signal import butter, ellip, sosfilt
 
 from src.realtime_engine import soft_limit
 
@@ -124,11 +124,11 @@ class DSPFinishChain:
         # Pre-computed Butterworth filters for 2x oversampled Harmonic Exciter
         self._exc_hp_in = butter(2, min(5500.0, sr * 0.42), btype="highpass", fs=sr, output="sos")
         self._exc_hp_out = butter(2, min(7000.0, sr * 0.44), btype="highpass", fs=sr, output="sos")
-        # 6th-order Chebyshev Type II anti-imaging / anti-aliasing lowpass at 2x rate
-        # Flat passband up to ~18 kHz with >=70 dB stopband rejection above 22.5 kHz
-        aa_stop = min(22500.0, sr * 0.47)
-        self._exc_aa_up = cheby2(6, 70.0, aa_stop, btype="lowpass", fs=sr * 2, output="sos")
-        self._exc_aa_dn = cheby2(6, 70.0, aa_stop, btype="lowpass", fs=sr * 2, output="sos")
+        # 6th-order Elliptic anti-imaging / anti-aliasing lowpass at 2x rate:
+        # +/-0.1 dB flat passband up to 19.2 kHz (0.40 * sr) with >=70 dB stopband rejection by 30 kHz.
+        aa_pass = min(19200.0, sr * 0.40)
+        self._exc_aa_up = ellip(6, 0.1, 70.0, aa_pass, btype="lowpass", fs=sr * 2, output="sos")
+        self._exc_aa_dn = ellip(6, 0.1, 70.0, aa_pass, btype="lowpass", fs=sr * 2, output="sos")
 
         self._eq_version = 1
         self._snapshot = self._make_snapshot(self.params, self._eq_version)
@@ -179,9 +179,11 @@ class DSPFinishChain:
             eq_version=eq_version,
         )
 
-    def reset_state(self) -> None:
+    def reset_state(self, fade_in: bool = False) -> None:
         """Request clean filter state reset (safe to call from UI or audio thread)."""
         self._reset_flag = True
+        if fade_in:
+            self._need_recovery_fade = True
 
     def update(self, **kwargs) -> None:
         """Compute new coefficients on caller thread and atomically publish immutable snapshot."""

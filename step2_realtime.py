@@ -57,6 +57,11 @@ def parse_args() -> argparse.Namespace:
         help="Apollo checkpoint: 'official' (JusperLee/Apollo, 256-dim, default), 'universal' (384-dim), or local path",
     )
     parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Required SHA-256 hex digest when loading a custom local --model checkpoint file",
+    )
+    parser.add_argument(
         "--mode",
         choices=RESTORE_MODES,
         default="additive",
@@ -181,6 +186,7 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         restore_mode=args.mode,
         crossover_hz=args.crossover_hz,
         checkpoint=args.model,
+        expected_sha256=args.expected_sha256,
     )
     try:
         load_sec = processor.load()
@@ -213,20 +219,26 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         # Diagnostic 1: Dry stream exactness (should be bit-identical to original input!)
         dry_max_err = float(np.max(np.abs(dry_stream - interleaved)))
 
-        # Diagnostic 2: Per-channel normalized Dry vs Wet cross-correlation lag (should be 0 samples!)
+        # Diagnostic 2: Per-channel normalized Dry vs Wet cross-correlation lag (independent per-channel silence check!)
         seg_len = min(orig_len, sr * 5)
         max_lag = 128
         d_seg = dry_stream[:seg_len].astype(np.float64)
         w_seg = wet_stream[:seg_len].astype(np.float64)
-        d_rms = float(np.sqrt(np.mean(d_seg * d_seg))) if seg_len > 0 else 0.0
-        w_rms = float(np.sqrt(np.mean(w_seg * w_seg))) if seg_len > 0 else 0.0
-        if seg_len <= max_lag * 2 or d_rms < 1e-6 or w_rms < 1e-6:
-            lag_report = "N/A (silence or too short)"
+        if seg_len <= max_lag * 2:
+            lag_report = "N/A (too short)"
         else:
-            ch_lags = []
+            ch_names = ("L", "R")
+            ch_reports = []
+            valid_lags = []
             for ch in range(d_seg.shape[1]):
                 dc = d_seg[:, ch]
                 wc = w_seg[:, ch]
+                d_ch_rms = float(np.sqrt(np.mean(dc * dc)))
+                w_ch_rms = float(np.sqrt(np.mean(wc * wc)))
+                cname = ch_names[ch] if ch < len(ch_names) else f"ch{ch}"
+                if d_ch_rms < 1e-6 or w_ch_rms < 1e-6:
+                    ch_reports.append(f"{cname}=N/A(silence)")
+                    continue
                 corrs = []
                 for lag in range(-max_lag, max_lag + 1):
                     if lag < 0:
@@ -238,12 +250,13 @@ def run_file_simulation(args: argparse.Namespace) -> None:
                     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
                     c = float(np.dot(a, b) / denom) if denom > 1e-12 else 0.0
                     corrs.append((lag, c))
-                ch_lags.append(max(corrs, key=lambda x: x[1])[0])
-            lag_report = (
-                f"{ch_lags[0]} samples (L={ch_lags[0]}, R={ch_lags[1]})"
-                if len(ch_lags) >= 2
-                else f"{ch_lags[0]} samples"
-            )
+                best_c_lag = max(corrs, key=lambda x: x[1])[0]
+                valid_lags.append(best_c_lag)
+                ch_reports.append(f"{cname}={best_c_lag}")
+            if not valid_lags:
+                lag_report = f"N/A ({', '.join(ch_reports)})"
+            else:
+                lag_report = f"{max(valid_lags, key=abs)} samples ({', '.join(ch_reports)})"
 
         # Diagnostic 3: Equal-length window seam continuity check around hop boundaries
         hop = processor.hop_samples
@@ -256,7 +269,6 @@ def run_file_simulation(args: argparse.Namespace) -> None:
             hi = min(len(diff_wet), lo + win_len)
             if hi > lo:
                 boundary_peaks.append(float(np.max(diff_wet[lo:hi])))
-            # Sample equal-length 8-sample windows across the hop interior
             int_lo = b + 200
             int_hi = min(len(diff_wet), b + hop - 200)
             if int_hi - int_lo >= win_len:
@@ -264,11 +276,11 @@ def run_file_simulation(args: argparse.Namespace) -> None:
                 reshaped = diff_wet[int_lo : int_lo + n_w * win_len].reshape(n_w, win_len, -1)
                 win_maxes = np.max(reshaped, axis=(1, 2))
                 interior_peaks.append(float(np.percentile(win_maxes, 95)))
-        seam_ratio = (
-            (max(boundary_peaks) / max(float(np.median(interior_peaks)), 1e-6))
-            if boundary_peaks and interior_peaks
-            else 0.0
-        )
+        if boundary_peaks and interior_peaks:
+            seam_ratio = max(boundary_peaks) / max(float(np.median(interior_peaks)), 1e-6)
+            seam_report = f"{seam_ratio:.2f}x interior 8-sample p95 ({len(boundary_peaks)} boundaries, expected <= 1.2x)"
+        else:
+            seam_report = f"N/A ({len(boundary_peaks)} boundaries inspected)"
 
         out_dir = args.sim_out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -284,7 +296,7 @@ def run_file_simulation(args: argparse.Namespace) -> None:
         print(f"  Peak VRAM          : {processor.stats.peak_vram_mb:.1f} MB")
         print(f"  Dry bit-exact err  : {dry_max_err:.2e}  (expected ~0.0)")
         print(f"  Dry<->Wet sync lag : {lag_report}  (expected 0)")
-        print(f"  Seam click ratio   : {seam_ratio:.2f}x interior 8-sample p95  (expected <= 1.2x)")
+        print(f"  Seam click ratio   : {seam_report}")
         print(f"  Saved WAVs         : {out_dir.resolve()}")
     finally:
         processor.unload()
@@ -320,6 +332,7 @@ def run_live(args: argparse.Namespace) -> None:
         restore_mode=args.mode,
         crossover_hz=args.crossover_hz,
         checkpoint=args.model,
+        expected_sha256=args.expected_sha256,
     )
     router = None
     try:
@@ -405,9 +418,9 @@ def run_live(args: argparse.Namespace) -> None:
             stopped = router.stop()
         if stopped:
             processor.unload()
+            print("Stopped cleanly.")
         else:
-            print("[WARN] Worker thread did not stop within timeout; skipping unsafe unload.")
-        print("Stopped cleanly.")
+            print("[WARN] Worker thread did not stop within timeout; skipped unsafe unload.")
 
 
 def main() -> None:

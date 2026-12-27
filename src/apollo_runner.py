@@ -107,7 +107,7 @@ def verify_upstream_apollo_repo(repo_dir: Path = APOLLO_REPO_DIR) -> None:
 
     try:
         status = subprocess.check_output(
-            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=all"],
             text=True,
             stderr=subprocess.STDOUT,
             timeout=10,
@@ -225,10 +225,14 @@ def _safe_fp16_istft():
     yield
 
 
+MAX_CHECKPOINT_BYTES = 512 * 1024 * 1024  # 512 MiB sanity cap against resource exhaustion
+
+
 def download_apollo_weights(
     checkpoint: str = "official",
     weights_dir: Path = DEFAULT_WEIGHTS_DIR,
     expected_sha256: Optional[str] = None,
+    allow_unverified_local: bool = False,
 ) -> Path:
     """Resolve and SHA-256 verify official/universal Apollo weights (or local checkpoint)."""
     weights_dir = Path(weights_dir)
@@ -271,8 +275,18 @@ def download_apollo_weights(
 
     candidate = Path(ref)
     if candidate.is_file():
+        size = candidate.stat().st_size
+        if size <= 0 or size > MAX_CHECKPOINT_BYTES:
+            raise RuntimeError(
+                f"Local checkpoint '{candidate}' size ({size} bytes) is outside allowed limit (<= 512 MiB)."
+            )
         if expected_sha256:
             verify_file_sha256(candidate, expected_sha256, f"local checkpoint {candidate.name}")
+        elif not allow_unverified_local:
+            raise RuntimeError(
+                f"Refusing to load unverified local checkpoint '{candidate}' without expected_sha256. "
+                "Pass --expected-sha256 <hex> (or use 'official' / 'universal')."
+            )
         return candidate
 
     raise FileNotFoundError(
@@ -286,12 +300,18 @@ def load_apollo_model(
     device: torch.device,
     weights_dir: Path = DEFAULT_WEIGHTS_DIR,
     expected_sha256: Optional[str] = None,
+    allow_unverified_local: bool = False,
 ) -> tuple[torch.nn.Module, dict]:
     """Load verified official (256-dim) or universal (384-dim) Apollo checkpoint with weights_only=True."""
     _ensure_apollo_on_path()
     import look2hear.models  # noqa: PLC0415
 
-    ckpt_path = download_apollo_weights(checkpoint, weights_dir, expected_sha256=expected_sha256)
+    ckpt_path = download_apollo_weights(
+        checkpoint,
+        weights_dir,
+        expected_sha256=expected_sha256,
+        allow_unverified_local=allow_unverified_local,
+    )
 
     safe_globals = _minimal_apollo_safe_globals()
     with torch.serialization.safe_globals(safe_globals):

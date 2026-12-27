@@ -1,6 +1,12 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0"
+if errorlevel 1 (
+    echo [ERROR] Failed to change directory to setup script folder.
+    pause
+    exit /b 1
+)
+setlocal enabledelayedexpansion
 set "APOLLO_COMMIT=e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6"
 set "BUILT_EXE=0"
 echo ============================================================================
@@ -65,22 +71,36 @@ if errorlevel 1 goto :fail
 ".venv\Scripts\pip.exe" check
 if errorlevel 1 goto :fail
 
-REM 4. Clone and verify pinned upstream JusperLee/Apollo commit
+REM 4. Clone and verify pinned upstream JusperLee/Apollo commit atomically
 where git >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Git is not installed. Please install Git from https://git-scm.com/
     goto :fail
 )
-if not exist "third_party\Apollo\.git" (
+if not exist "third_party\Apollo\look2hear\models\apollo.py" (
     echo [4/7] Cloning upstream JusperLee/Apollo at pinned commit %APOLLO_COMMIT%...
     if not exist "third_party" mkdir third_party
-    git init third_party\Apollo
+    if exist "third_party\.Apollo.tmp" rmdir /s /q "third_party\.Apollo.tmp"
+    git init "third_party\.Apollo.tmp"
     if errorlevel 1 goto :fail
-    git -C third_party\Apollo remote add origin https://github.com/JusperLee/Apollo.git
+    git -C "third_party\.Apollo.tmp" remote add origin https://github.com/JusperLee/Apollo.git
     if errorlevel 1 goto :fail
-    git -C third_party\Apollo fetch --depth 1 origin %APOLLO_COMMIT%
-    if errorlevel 1 goto :fail
-    git -C third_party\Apollo checkout --detach FETCH_HEAD
+    git -C "third_party\.Apollo.tmp" fetch --depth 1 origin %APOLLO_COMMIT%
+    if errorlevel 1 (
+        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        goto :fail
+    )
+    git -C "third_party\.Apollo.tmp" checkout --detach FETCH_HEAD
+    if errorlevel 1 (
+        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        goto :fail
+    )
+    if exist "third_party\Apollo" (
+        echo [ERROR] Incomplete third_party\Apollo exists. Remove it manually and re-run setup.bat.
+        rmdir /s /q "third_party\.Apollo.tmp" >nul 2>&1
+        goto :fail
+    )
+    move "third_party\.Apollo.tmp" "third_party\Apollo" >nul
     if errorlevel 1 goto :fail
 ) else (
     echo [4/7] Verifying existing third_party\Apollo commit...

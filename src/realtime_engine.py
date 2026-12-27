@@ -48,8 +48,8 @@ PRESETS = {
         overlap_sec=0.25,
         pad_left_sec=0.75,
         pad_right_sec=0.50,
-        prebuffer_sec=0.45,
-        description="音質重視（推奨）：広い前後コンテキストで繋ぎ目ノイズ極小・遅延約2.2秒",
+        prebuffer_sec=0.55,
+        description="音質重視（推奨）：広い前後コンテキストで繋ぎ目ノイズ極小・遅延約2.3秒",
     ),
     "ultra_quality": StreamingPreset(
         name="ultra_quality",
@@ -57,8 +57,8 @@ PRESETS = {
         overlap_sec=0.40,
         pad_left_sec=1.00,
         pad_right_sec=0.60,
-        prebuffer_sec=0.55,
-        description="最高音質：長チャンク＋最大コンテキスト・遅延約3.1秒",
+        prebuffer_sec=0.65,
+        description="最高音質：長チャンク＋最大コンテキスト・遅延約3.2秒",
     ),
     "balanced": StreamingPreset(
         name="balanced",
@@ -66,7 +66,7 @@ PRESETS = {
         overlap_sec=0.20,
         pad_left_sec=0.50,
         pad_right_sec=0.35,
-        prebuffer_sec=0.35,
+        prebuffer_sec=0.42,
         description="バランス：音質と遅延の両立・遅延約1.7秒",
     ),
     "low_latency": StreamingPreset(
@@ -75,7 +75,7 @@ PRESETS = {
         overlap_sec=0.15,
         pad_left_sec=0.35,
         pad_right_sec=0.25,
-        prebuffer_sec=0.28,
+        prebuffer_sec=0.32,
         description="低遅延寄り：動画視聴時のズレ抑制・遅延約1.2秒",
     ),
 }
@@ -87,6 +87,7 @@ class EngineStats:
     silent_chunks_skipped: int = 0
     nonfinite_recoveries: int = 0
     discontinuity_resyncs: int = 0
+    warmup_infer_ms: float = 0.0
     last_infer_ms: float = 0.0
     avg_infer_ms: float = 0.0
     last_rtf: float = 0.0
@@ -135,6 +136,11 @@ class StereoRingBuffer:
             self._read_pos = 0
             self._write_pos = 0
             self._size = 0
+
+    def mark_discontinuity(self) -> None:
+        """Record an external host stream drop (e.g., WASAPI input_overflow) for worker resync."""
+        with self._lock:
+            self.discontinuity_seq += 1
 
     def write(self, frames: np.ndarray) -> int:
         """Append [N, C] float32 frames; drops oldest frames on overflow and records discontinuity."""
@@ -228,6 +234,11 @@ class PairedOutputRingBuffer:
             self._read_pos = 0
             self._write_pos = 0
             self._size = 0
+
+    def mark_discontinuity(self) -> None:
+        """Record an external host stream drop (e.g., WASAPI input_overflow) for worker resync."""
+        with self._lock:
+            self.discontinuity_seq += 1
 
     def write_pair(self, dry: np.ndarray, wet: np.ndarray) -> int:
         """Append time-aligned [N, C] dry and wet frames."""
@@ -335,6 +346,7 @@ class StreamingApolloProcessor:
         restore_mode: str = "additive",
         crossover_hz: Optional[float] = 12000.0,
         checkpoint: str = "official",
+        expected_sha256: Optional[str] = None,
         device: str = "auto",
         silence_threshold: float = 1e-5,
     ) -> None:
@@ -350,6 +362,7 @@ class StreamingApolloProcessor:
         self.restore_mode = restore_mode
         self.crossover_hz = float(crossover_hz) if crossover_hz is not None else 12000.0
         self.checkpoint = checkpoint
+        self.expected_sha256 = expected_sha256
         self.silence_threshold = float(silence_threshold)
         self.model_meta: dict = {}
 
@@ -408,7 +421,11 @@ class StreamingApolloProcessor:
             torch.cuda.synchronize(self.device)
 
         t0 = time.perf_counter()
-        self.model, self.model_meta = load_apollo_model(self.checkpoint, self.device)
+        self.model, self.model_meta = load_apollo_model(
+            self.checkpoint,
+            self.device,
+            expected_sha256=self.expected_sha256,
+        )
         self.adapter = ApolloFP16Adapter(self.model)
 
         # Warmup on exact streaming window size so first live chunk has zero JIT lag
@@ -418,7 +435,15 @@ class StreamingApolloProcessor:
             out_w = self.adapter(dummy, use_fp16=self.effective_fp16)
             if not bool(torch.isfinite(out_w).all()):
                 raise RuntimeError("Apollo warmup output contained NaN or Inf.")
-        del dummy, out_w
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            # Measure steady-state inference duration (2nd pass, after kernel JIT) for prebuffer sizing
+            tw0 = time.perf_counter()
+            out_w2 = self.adapter(dummy, use_fp16=self.effective_fp16)
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            self.stats.warmup_infer_ms = (time.perf_counter() - tw0) * 1000.0
+        del dummy, out_w, out_w2
 
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)

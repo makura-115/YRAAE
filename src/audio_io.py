@@ -285,11 +285,18 @@ def additive_high_band(
             if np.any(rot_mask):
                 t_dry = np.clip((ratio[rot_mask] - 0.02) / 0.06, 0.0, 1.0).astype(np.float32)
                 w_dry_phase = t_dry * t_dry * (3.0 - 2.0 * t_dry)
+                d_sub = d_hi[rot_mask]
+                w_sub = w_hi[rot_mask]
+                d_mag_sub = d_mag[rot_mask]
+                d_ang = np.angle(d_sub).astype(np.float32)
+                w_ang = np.angle(w_sub).astype(np.float32)
+                # When Dry is effectively zero (codec cutoff / silence), angle(0)=0 is arbitrary;
+                # use Wet phase directly and scale only the magnitude by target_mag (= m_hi * |W|).
+                zero_dry = d_mag_sub <= (eps * np.float32(10.0))
                 m_rot = np.broadcast_to(m_hi, d_hi.shape)[rot_mask]
-                d_ang = np.angle(d_hi[rot_mask]).astype(np.float32)
-                w_ang = np.angle(w_hi[rot_mask]).astype(np.float32)
                 delta = np.arctan2(np.sin(w_ang - d_ang), np.cos(w_ang - d_ang)).astype(np.float32)
-                out_ang = d_ang + (1.0 - w_dry_phase) * m_rot * delta
+                blend_ang = d_ang + (1.0 - w_dry_phase) * m_rot * delta
+                out_ang = np.where(zero_dry, w_ang, blend_ang)
                 out_hi[rot_mask] = target_mag[rot_mask] * (np.cos(out_ang) + 1j * np.sin(out_ang))
 
             y_spec[:, hi_rows, :] = out_hi

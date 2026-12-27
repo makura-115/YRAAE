@@ -21,6 +21,7 @@ inputs/
 outputs/
 logs/
 config.json
+config.json.tmp.*
 .env
 .env.*
 !.env.example

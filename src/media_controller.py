@@ -118,10 +118,14 @@ class WindowsMediaController:
         self._thread: Optional[threading.Thread] = None
         self._manager = None
 
-        # Session tracking (generation increments whenever the bound app session changes)
+        # Session tracking (generation increments whenever the bound session object or app changes)
         self._active_session = None
         self._active_app_id: str = ""
         self._session_gen: int = 0
+
+        # Refresh ordering guard (prevents out-of-order await completion from reviving stale state)
+        self._refresh_seq: int = 0
+        self._latest_applied_refresh_seq: int = 0
 
         # Anchor & optimistic seek serialization
         self._last_raw_pos: float = -1.0
@@ -132,6 +136,17 @@ class WindowsMediaController:
         self._pending_seek_until: float = 0.0
         self._seek_seq: int = 0
         self._last_command_error: str = ""
+
+    @staticmethod
+    def _sessions_equal(a, b) -> bool:
+        if a is b:
+            return True
+        if a is None or b is None:
+            return False
+        try:
+            return bool(a == b)
+        except Exception:  # noqa: BLE001
+            return False
 
     def start(self) -> None:
         if not WINRT_AVAILABLE:
@@ -144,7 +159,7 @@ class WindowsMediaController:
         self._thread.start()
 
     def stop(self, timeout: float = 2.0) -> bool:
-        """Stop SMTC worker cleanly, canceling pending asyncio tasks. Returns True if exited."""
+        """Stop SMTC worker cleanly, canceling all pending tasks (including WinRT waits)."""
         with self._loop_lock:
             self._closing = True
             self._stop_event.set()
@@ -157,7 +172,7 @@ class WindowsMediaController:
                     except RuntimeError:
                         pass
                 try:
-                    loop.call_soon_threadsafe(self._cancel_command_tasks_on_loop, loop)
+                    loop.call_soon_threadsafe(self._cancel_all_tasks_on_loop, loop)
                 except RuntimeError:
                     pass
 
@@ -170,10 +185,9 @@ class WindowsMediaController:
             self._thread = None
         return True
 
-    def _cancel_command_tasks_on_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+    def _cancel_all_tasks_on_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         for task in asyncio.all_tasks(loop):
-            if task.get_name().startswith("smtc-cmd"):
-                task.cancel()
+            task.cancel()
 
     def get_state(self) -> MediaState:
         with self._lock:
@@ -187,7 +201,10 @@ class WindowsMediaController:
             self._loop = loop
             self._wake_event = wake
         try:
-            loop.run_until_complete(self._poll_loop(wake))
+            try:
+                loop.run_until_complete(self._poll_loop(wake))
+            except asyncio.CancelledError:
+                pass
             # Cancel & drain any remaining tasks before closing the event loop
             pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
             for task in pending:
@@ -249,8 +266,10 @@ class WindowsMediaController:
         while not self._stop_event.is_set():
             if self._manager is None:
                 try:
-                    self._manager = await MediaManager.request_async()
+                    self._manager = await asyncio.wait_for(MediaManager.request_async(), timeout=4.0)
                     backoff = 1.0
+                except asyncio.CancelledError:
+                    break
                 except Exception as exc:  # noqa: BLE001
                     with self._lock:
                         self._state = MediaState(connected=False, session_gen=self._session_gen, error=str(exc))
@@ -259,13 +278,18 @@ class WindowsMediaController:
                     continue
 
             try:
-                await self._refresh_once()
+                await asyncio.wait_for(self._refresh_once(), timeout=3.0)
+            except asyncio.CancelledError:
+                break
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._state.error = str(exc)
             await self._sleep_interruptible(self.poll_interval_sec, wake)
 
     async def _refresh_once(self) -> None:
+        self._refresh_seq += 1
+        my_seq = self._refresh_seq
+
         sess = self._pick_session()
         if sess is None:
             if self._active_session is not None or self._active_app_id:
@@ -273,12 +297,19 @@ class WindowsMediaController:
             self._active_session = None
             self._active_app_id = ""
             with self._lock:
-                self._pending_seek_until = 0.0
-                self._state = MediaState(connected=False, session_gen=self._session_gen)
+                if my_seq >= self._latest_applied_refresh_seq:
+                    self._latest_applied_refresh_seq = my_seq
+                    self._pending_seek_until = 0.0
+                    self._state = MediaState(connected=False, session_gen=self._session_gen)
             return
 
         app_id = getattr(sess, "source_app_user_model_id", "") or ""
-        if self._active_session is None or app_id != self._active_app_id:
+        # Detect BOTH app change AND distinct session object within the same browser/app
+        if (
+            self._active_session is None
+            or app_id != self._active_app_id
+            or not self._sessions_equal(sess, self._active_session)
+        ):
             self._session_gen += 1
             self._active_app_id = app_id
             with self._lock:
@@ -287,6 +318,11 @@ class WindowsMediaController:
         cur_gen = self._session_gen
 
         info = await sess.try_get_media_properties_async()
+
+        # Re-validate after await: discard stale refresh if a newer refresh or session change occurred
+        if my_seq < self._latest_applied_refresh_seq or cur_gen != self._session_gen:
+            return
+
         pb = sess.get_playback_info()
         tl = sess.get_timeline_properties()
 
@@ -354,6 +390,10 @@ class WindowsMediaController:
         can_next = bool(getattr(controls, "is_next_enabled", False)) if controls else False
 
         with self._lock:
+            if my_seq < self._latest_applied_refresh_seq or cur_gen != self._session_gen:
+                return
+            self._latest_applied_refresh_seq = my_seq
+
             # Avoid overwriting optimistic seek position briefly while browser catches up
             if now_mono < self._pending_seek_until and self._state.session_gen == cur_gen:
                 computed_pos = self._state.interpolated_position(now_mono)
