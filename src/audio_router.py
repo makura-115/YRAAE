@@ -116,11 +116,21 @@ def is_virtual_cable_input(dev: AudioDeviceInfo) -> bool:
 
 
 def is_virtual_cable_output(dev: AudioDeviceInfo) -> bool:
-    """Strictly match known VB-Cable playback endpoints."""
+    """Conservatively match VB-Cable playback endpoints (including Windows re-numbered/suffixed names)
+    so self-loop prevention still triggers on e.g. 'CABLE Input (2- VB-Audio Virtual Cable)'."""
     u = dev.name.strip().upper()
     if "VOICEMEETER" in u:
         return False
-    return u in _VB_CABLE_OUT_EXACT
+    return (
+        u in _VB_CABLE_OUT_EXACT
+        or u.startswith("CABLE INPUT")
+        or u.startswith("CABLE IN 16CH")
+        or u.startswith("CABLE-A INPUT")
+        or u.startswith("CABLE-B INPUT")
+        or u.startswith("CABLE-C INPUT")
+        or u.startswith("CABLE-D INPUT")
+        or ("VB-AUDIO" in u and "CABLE" in u and ("INPUT" in u or "IN 16CH" in u))
+    )
 
 
 def is_self_loop_route(in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> bool:
@@ -524,9 +534,11 @@ class RealtimeAudioRouter:
         self.dsp_chain = dsp_chain if dsp_chain is not None else DSPFinishChain(sr=self.sr, channels=self.channels)
         self._dsp_was_active = False
 
-        # Smooth crossfade (20 ms) for bypass / wet_mix / volume changes to avoid clicks
+        # Smooth crossfade (20 ms) for bypass / wet_mix / DSP gate / volume changes to avoid clicks
         self._current_mix = 0.0 if self.bypass else self.wet_mix
         self._mix_step = 1.0 / max(1, int(0.02 * self.sr))
+        # Independent 0..1 DSP bypass gate (never shares scale with wet_mix so wet<100% isn't squared!)
+        self._dsp_gate = 0.0 if (self.bypass or self.wet_mix <= 1e-4) else 1.0
         # Always start from 0.0 gain and ramp smoothly to target (or stay 0.0 when muted!)
         self._current_gain = 0.0
         self._gain_step = 1.0 / max(1, int(0.02 * self.sr))
@@ -778,14 +790,12 @@ class RealtimeAudioRouter:
                 wet[frames - fade_len : frames] *= fade
                 self._need_resume_fade = True
 
-            # Click-free bypass / wet_mix crossfade (with smooth DSP dry-blend on bypass entry!)
+            # 1. Click-free Dry/Wet mix crossfade (linear in [0, wet_mix], never squared)
             target_mix = 0.0 if self.bypass else float(np.clip(self.wet_mix, 0.0, 1.0))
-            r_ramp: Optional[np.ndarray] = None
             if abs(target_mix - self._current_mix) < 1e-5:
                 self._current_mix = target_mix
                 if target_mix <= 0.0:
                     mixed = dry
-                    self._reset_dsp_if_needed()
                 elif target_mix >= 1.0:
                     mixed = wet
                 else:
@@ -795,20 +805,32 @@ class RealtimeAudioRouter:
                 ramp = self._current_mix + direction * self._mix_step * np.arange(1, frames + 1, dtype=np.float32)
                 ramp = np.minimum(ramp, target_mix) if direction > 0 else np.maximum(ramp, target_mix)
                 self._current_mix = float(ramp[-1])
-                r_ramp = ramp[:, None]
-                mixed = dry * (1.0 - r_ramp) + wet * r_ramp
+                r_mix = ramp[:, None]
+                mixed = dry * (1.0 - r_mix) + wet * r_mix
 
-            # Zero-latency finishing DSP (skipped completely during full bypass, resetting state above)
-            if self.dsp_chain is not None and (target_mix > 1e-4 or self._current_mix > 1e-4 or r_ramp is not None):
-                proc_mixed = self.dsp_chain.process(mixed)
-                self._dsp_was_active = True
-                if target_mix <= 1e-4 and r_ramp is not None:
-                    # Smoothly crossfade out of EQ/DSP into unprocessed dry during bypass entry (zero step!)
-                    mixed = dry * (1.0 - r_ramp) + proc_mixed * r_ramp
-                    if self._current_mix <= 1e-4:
-                        self._reset_dsp_if_needed()
+            # 2. Zero-latency finishing DSP with independent 0..1 bypass gate (20 ms smooth fade both ways)
+            target_dsp_gate = 0.0 if target_mix <= 1e-4 else 1.0
+            if self.dsp_chain is not None:
+                if target_dsp_gate <= 0.0 and self._dsp_gate <= 1e-5:
+                    self._dsp_gate = 0.0
+                    self._reset_dsp_if_needed()
+                elif abs(target_dsp_gate - self._dsp_gate) < 1e-5:
+                    self._dsp_gate = target_dsp_gate
+                    mixed = self.dsp_chain.process(mixed)
+                    self._dsp_was_active = True
                 else:
-                    mixed = proc_mixed
+                    d_dir = 1.0 if target_dsp_gate > self._dsp_gate else -1.0
+                    g_vec = self._dsp_gate + d_dir * self._mix_step * np.arange(1, frames + 1, dtype=np.float32)
+                    g_vec = np.minimum(g_vec, target_dsp_gate) if d_dir > 0 else np.maximum(g_vec, target_dsp_gate)
+                    self._dsp_gate = float(g_vec[-1])
+                    proc_mixed = self.dsp_chain.process(mixed)
+                    self._dsp_was_active = True
+                    if proc_mixed is not mixed:
+                        g_col = g_vec[:, None]
+                        mixed = mixed * (1.0 - g_col) + proc_mixed * g_col
+                    if target_dsp_gate <= 0.0 and self._dsp_gate <= 1e-5:
+                        self._dsp_gate = 0.0
+                        self._reset_dsp_if_needed()
 
             # Smooth 10 ms fade-in on startup or underrun recovery
             if self._need_resume_fade:
@@ -1016,6 +1038,7 @@ class RealtimeAudioRouter:
         self._initial_hop_infer_sec = None
         self._need_resume_fade = False
         self._current_mix = 0.0 if self.bypass else float(np.clip(self.wet_mix, 0.0, 1.0))
+        self._dsp_gate = 0.0 if (self.bypass or self.wet_mix <= 1e-4) else 1.0
         self._current_gain = 0.0
         self._last_in_discontinuity = self.in_ring.discontinuity_seq
         self.host_input_overflows = 0
