@@ -83,29 +83,44 @@ def get_wasapi_devices() -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo]]:
     return inputs, outputs
 
 
+_VB_CABLE_IN_EXACT = frozenset(
+    {
+        "CABLE OUTPUT",
+        "CABLE OUTPUT (VB-AUDIO VIRTUAL CABLE)",
+        "CABLE-A OUTPUT (VB-AUDIO CABLE A)",
+        "CABLE-B OUTPUT (VB-AUDIO CABLE B)",
+        "CABLE-C OUTPUT (VB-AUDIO CABLE C)",
+        "CABLE-D OUTPUT (VB-AUDIO CABLE D)",
+    }
+)
+_VB_CABLE_OUT_EXACT = frozenset(
+    {
+        "CABLE INPUT",
+        "CABLE IN 16CH",
+        "CABLE INPUT (VB-AUDIO VIRTUAL CABLE)",
+        "CABLE IN 16CH (VB-AUDIO VIRTUAL CABLE)",
+        "CABLE-A INPUT (VB-AUDIO CABLE A)",
+        "CABLE-B INPUT (VB-AUDIO CABLE B)",
+        "CABLE-C INPUT (VB-AUDIO CABLE C)",
+        "CABLE-D INPUT (VB-AUDIO CABLE D)",
+    }
+)
+
+
 def is_virtual_cable_input(dev: AudioDeviceInfo) -> bool:
-    """Strictly match VB-Cable capture endpoint ('CABLE Output'), excluding mics & VoiceMeeter."""
+    """Strictly match known VB-Cable capture endpoints, rejecting mics & VoiceMeeter."""
     u = dev.name.strip().upper()
     if "VOICEMEETER" in u:
         return False
-    return (
-        u == "CABLE OUTPUT"
-        or u.startswith("CABLE OUTPUT (")
-        or ("VB-AUDIO" in u and "CABLE" in u and "OUTPUT" in u)
-    )
+    return u in _VB_CABLE_IN_EXACT
 
 
 def is_virtual_cable_output(dev: AudioDeviceInfo) -> bool:
-    """Strictly match VB-Cable playback endpoint ('CABLE Input' / 'CABLE In 16ch')."""
+    """Strictly match known VB-Cable playback endpoints."""
     u = dev.name.strip().upper()
     if "VOICEMEETER" in u:
         return False
-    return (
-        u in ("CABLE INPUT", "CABLE IN 16CH")
-        or u.startswith("CABLE INPUT (")
-        or u.startswith("CABLE IN 16CH (")
-        or ("VB-AUDIO" in u and "CABLE" in u and ("INPUT" in u or "IN 16CH" in u))
-    )
+    return u in _VB_CABLE_OUT_EXACT
 
 
 def is_self_loop_route(in_dev: AudioDeviceInfo, out_dev: AudioDeviceInfo) -> bool:
@@ -763,8 +778,9 @@ class RealtimeAudioRouter:
                 wet[frames - fade_len : frames] *= fade
                 self._need_resume_fade = True
 
-            # Click-free bypass / wet_mix crossfade
+            # Click-free bypass / wet_mix crossfade (with smooth DSP dry-blend on bypass entry!)
             target_mix = 0.0 if self.bypass else float(np.clip(self.wet_mix, 0.0, 1.0))
+            r_ramp: Optional[np.ndarray] = None
             if abs(target_mix - self._current_mix) < 1e-5:
                 self._current_mix = target_mix
                 if target_mix <= 0.0:
@@ -779,13 +795,20 @@ class RealtimeAudioRouter:
                 ramp = self._current_mix + direction * self._mix_step * np.arange(1, frames + 1, dtype=np.float32)
                 ramp = np.minimum(ramp, target_mix) if direction > 0 else np.maximum(ramp, target_mix)
                 self._current_mix = float(ramp[-1])
-                r = ramp[:, None]
-                mixed = dry * (1.0 - r) + wet * r
+                r_ramp = ramp[:, None]
+                mixed = dry * (1.0 - r_ramp) + wet * r_ramp
 
             # Zero-latency finishing DSP (skipped completely during full bypass, resetting state above)
-            if self.dsp_chain is not None and (target_mix > 1e-4 or self._current_mix > 1e-4):
-                mixed = self.dsp_chain.process(mixed)
+            if self.dsp_chain is not None and (target_mix > 1e-4 or self._current_mix > 1e-4 or r_ramp is not None):
+                proc_mixed = self.dsp_chain.process(mixed)
                 self._dsp_was_active = True
+                if target_mix <= 1e-4 and r_ramp is not None:
+                    # Smoothly crossfade out of EQ/DSP into unprocessed dry during bypass entry (zero step!)
+                    mixed = dry * (1.0 - r_ramp) + proc_mixed * r_ramp
+                    if self._current_mix <= 1e-4:
+                        self._reset_dsp_if_needed()
+                else:
+                    mixed = proc_mixed
 
             # Smooth 10 ms fade-in on startup or underrun recovery
             if self._need_resume_fade:

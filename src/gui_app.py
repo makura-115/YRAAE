@@ -344,10 +344,10 @@ def _validate_config_strict(raw: object) -> Tuple[dict, bool]:
             bad = True
             return default
         f = float(v)
-        if not math.isfinite(f):
+        if not math.isfinite(f) or f < lo or f > hi:
             bad = True
-            return default
-        return float(min(max(f, lo), hi))
+            return float(min(max(f, lo), hi)) if math.isfinite(f) else default
+        return f
 
     cfg["model"] = _chk_str("model", DEFAULT_CONFIG["model"], ("official", "universal"))
     cfg["preset"] = _chk_str("preset", DEFAULT_CONFIG["preset"], tuple(PRESETS.keys()))
@@ -393,7 +393,14 @@ def load_config_with_status() -> Tuple[dict, bool]:
             cfg, had_invalid = _validate_config_strict(loaded)
             if had_invalid:
                 logger.warning("config.json contained invalid field types; holding auto-start with safe volume.")
-                if "output_volume" not in loaded or isinstance(loaded.get("output_volume"), bool) or not isinstance(loaded.get("output_volume"), (int, float)):
+                vol_raw = loaded.get("output_volume")
+                vol_valid = (
+                    isinstance(vol_raw, (int, float))
+                    and not isinstance(vol_raw, bool)
+                    and math.isfinite(float(vol_raw))
+                    and 0.0 <= float(vol_raw) <= 1.0
+                )
+                if not vol_valid:
                     cfg["output_volume"] = 0.50
                 return cfg, True
             return cfg, False
@@ -1259,9 +1266,11 @@ class ApolloConsoleWindow(QMainWindow):
         dev_row.setSpacing(8)
         dev_row.addWidget(QLabel("IN :"))
         self.cmb_in = QComboBox()
+        self.cmb_in.currentIndexChanged.connect(self._on_route_selection_changed)
         dev_row.addWidget(self.cmb_in, 1)
         dev_row.addWidget(QLabel("OUT:"))
         self.cmb_out = QComboBox()
+        self.cmb_out.currentIndexChanged.connect(self._on_route_selection_changed)
         dev_row.addWidget(self.cmb_out, 1)
         self.btn_refresh = QPushButton("[ ↻ ]")
         self.btn_refresh.setToolTip("オーディオデバイス一覧を再スキャン")
@@ -1275,6 +1284,7 @@ class ApolloConsoleWindow(QMainWindow):
         self.cmb_model = QComboBox()
         self.cmb_model.addItem("Official Apollo (256-dim / 推奨)", "official")
         self.cmb_model.addItem("Universal Apollo (384-dim)", "universal")
+        self.cmb_model.currentIndexChanged.connect(self._on_route_selection_changed)
         ctl_row.addWidget(self.cmb_model, 1)
 
         ctl_row.addWidget(QLabel("PRESET:"))
@@ -1282,6 +1292,7 @@ class ApolloConsoleWindow(QMainWindow):
         for key, preset in PRESETS.items():
             est = preset.algorithmic_latency_sec + preset.prebuffer_sec
             self.cmb_preset.addItem(f"{key} (~{est:.1f}s)", key)
+        self.cmb_preset.currentIndexChanged.connect(self._on_route_selection_changed)
         ctl_row.addWidget(self.cmb_preset, 1)
 
         self.btn_start = QPushButton("[ ▶ START / APPLY ]")
@@ -1689,12 +1700,17 @@ class ApolloConsoleWindow(QMainWindow):
         self._schedule_config_save()
 
     # ------------------------------------------------------------------ Engine Lifecycle
+    def _on_route_selection_changed(self, *_args) -> None:
+        """Cancel pending auto-start if the user manually changes route/model/preset before APPLY."""
+        if not self._restoring and hasattr(self, "_auto_start_timer") and self._auto_start_timer.isActive():
+            self._auto_start_timer.stop()
+
     def _try_auto_start(self) -> None:
         if self._closing or self.is_loading:
             return
         if self._config_corrupt:
             self.lbl_telemetry.setText(
-                "YRAAE // STANDBY: config.json が破損していたため自動起動を保留しました（音量・経路確認後に START）"
+                "YRAAE // STANDBY: config.json に不正値が含まれていたため自動起動を保留しました（確認後に START）"
             )
             return
         in_dev = self.cmb_in.currentData()
@@ -1709,12 +1725,19 @@ class ApolloConsoleWindow(QMainWindow):
                 "YRAAE // BLOCKED: 仮想ケーブルの自己ループ経路を検出しました（出力に物理DACを選択してください）"
             )
             return
-        # Never auto-capture a microphone or non-VB-Cable input without explicit saved permission
-        if not is_virtual_cable_input(in_dev) and not bool(self.cfg.get("allow_non_cable_autostart", False)):
+        # Never auto-start a device that was switched in the UI away from the committed saved input
+        if self._saved_input_name and in_dev.name != self._saved_input_name:
             self.lbl_telemetry.setText(
-                "YRAAE // STANDBY: VB-Cable以外の入力が選択されているため自動起動を保留しました（確認後に START）"
+                "YRAAE // STANDBY: 入力デバイスが未適用のため自動起動を保留しました（START / APPLY で開始）"
             )
             return
+        # Never auto-capture a microphone or non-VB-Cable input without explicit saved permission for that exact device
+        if not is_virtual_cable_input(in_dev):
+            if not (bool(self.cfg.get("allow_non_cable_autostart", False)) and self._saved_input_name == in_dev.name):
+                self.lbl_telemetry.setText(
+                    "YRAAE // STANDBY: VB-Cable以外の入力が選択されているため自動起動を保留しました（確認後に START）"
+                )
+                return
         self.start_engine()
 
     def start_engine(self) -> None:
@@ -1905,7 +1928,17 @@ class ApolloConsoleWindow(QMainWindow):
 
         success, stop_err = outcome
         if not success:
-            # Ownership already restored to self.router/self.processor; do not close or restart
+            # Ownership already restored to self.router/self.processor; ALWAYS ensure STOP retry stays enabled
+            # even if closeEvent ran in the post-emit gap before QThread.run returned!
+            self._close_stop_failed = self._closing
+            self.btn_start.setEnabled(not self._closing)
+            self.btn_stop.setEnabled(True)
+            self.lbl_status_dot.setText("◐ STOPPING")
+            self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
+            detail = f" ({stop_err})" if stop_err else ""
+            self.lbl_telemetry.setText(
+                f"WARN: 推論ワーカーの停止完了を待機中です{detail}。数秒後に再試行してください。"
+            )
             return
 
         err_msg = self._pending_error_msg or (f"Stop warning: {stop_err}" if stop_err else None)
@@ -2201,7 +2234,19 @@ class ApolloConsoleWindow(QMainWindow):
             return
 
         if self._close_stop_failed:
-            # A stop attempt just timed out and router is still alive; keep window visible so user can retry
+            # If the stuck worker has since exited, reclaim & finish shutdown cleanly;
+            # otherwise keep window visible with STOP retry enabled.
+            if self.router is not None and not self.router.is_worker_alive:
+                self._close_stop_failed = False
+                self.stop_engine()
+                if not self.media_ctrl.stop():
+                    logger.warning("SMTC worker thread did not exit within close timeout; keeping reference.")
+                self._deferred_close_ready = True
+                super().closeEvent(event)
+                return
+            self.btn_stop.setEnabled(True)
+            self.lbl_status_dot.setText("◐ STOPPING")
+            self.lbl_status_dot.setStyleSheet(f"color: {ACCENT_AMBER}; font-weight: bold;")
             event.ignore()
             return
 

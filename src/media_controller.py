@@ -419,17 +419,23 @@ class WindowsMediaController:
                 error=self._last_command_error,
             )
 
-    def _on_future_done(self, fut) -> None:
+    def _on_future_done(self, fut, expected_gen: Optional[int] = None) -> None:
         try:
             exc = fut.exception()
         except Exception:  # noqa: BLE001
             return
         if exc is not None and not isinstance(exc, asyncio.CancelledError):
             with self._lock:
+                if expected_gen is not None and self._session_gen != expected_gen:
+                    return
                 self._last_command_error = f"{type(exc).__name__}: {exc}"
                 self._state.error = self._last_command_error
 
-    def _dispatch(self, coro_factory: Callable[[], Coroutine]) -> bool:
+    def _dispatch(
+        self,
+        coro_factory: Callable[[], Coroutine],
+        expected_gen: Optional[int] = None,
+    ) -> bool:
         """Schedule a command coroutine only while the worker loop is active (zero unawaited leaks)."""
         with self._loop_lock:
             loop = self._loop
@@ -453,7 +459,7 @@ class WindowsMediaController:
             except Exception:
                 coro.close()
                 return False
-        fut.add_done_callback(self._on_future_done)
+        fut.add_done_callback(lambda f, g=expected_gen: self._on_future_done(f, g))
         return True
 
     def _get_verified_session(self, expected_gen: int, capability_attr: str):
@@ -493,7 +499,7 @@ class WindowsMediaController:
 
             return _act()
 
-        return self._dispatch(_make)
+        return self._dispatch(_make, expected_gen=gen)
 
     def skip_previous(self, expected_gen: Optional[int] = None) -> bool:
         st = self.get_state()
@@ -518,7 +524,7 @@ class WindowsMediaController:
 
             return _act()
 
-        return self._dispatch(_make)
+        return self._dispatch(_make, expected_gen=gen)
 
     def skip_next(self, expected_gen: Optional[int] = None) -> bool:
         st = self.get_state()
@@ -543,7 +549,7 @@ class WindowsMediaController:
 
             return _act()
 
-        return self._dispatch(_make)
+        return self._dispatch(_make, expected_gen=gen)
 
     def seek_seconds(self, target_sec: float, expected_gen: Optional[int] = None) -> bool:
         if not math.isfinite(target_sec):
@@ -615,7 +621,7 @@ class WindowsMediaController:
 
             return _act()
 
-        dispatched = self._dispatch(_make)
+        dispatched = self._dispatch(_make, expected_gen=gen)
         if not dispatched:
             _rollback("")
             return False

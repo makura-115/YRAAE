@@ -154,7 +154,6 @@ class StereoRingBuffer:
             self._read_pos = 0
             self._write_pos = 0
             self._size = 0
-            self.overflow_count += 1
             self.discontinuity_seq += 1
             if n == 0:
                 return 0
@@ -260,37 +259,6 @@ class PairedOutputRingBuffer:
             self._read_pos = 0
             self._write_pos = 0
             self._size = 0
-
-    def mark_discontinuity(self) -> None:
-        """Record an external host stream drop (e.g., WASAPI input_overflow) for worker resync."""
-        with self._lock:
-            self.discontinuity_seq += 1
-
-    def write_after_discontinuity(self, frames: np.ndarray) -> int:
-        """Atomically drop stale pre-gap frames, bump discontinuity_seq, and write post-gap frames."""
-        arr = np.asarray(frames, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        n = arr.shape[0]
-        with self._lock:
-            if self._size > 0:
-                self.overflow_frames += self._size
-            self._read_pos = 0
-            self._write_pos = 0
-            self._size = 0
-            self.overflow_count += 1
-            self.discontinuity_seq += 1
-            if n == 0:
-                return 0
-            if n > self.capacity:
-                dropped = n - self.capacity
-                self.overflow_frames += dropped
-                arr = arr[-self.capacity :]
-                n = self.capacity
-            self._buf[:n] = arr
-            self._write_pos = n % self.capacity
-            self._size = n
-            return n
 
     def write_pair(self, dry: np.ndarray, wet: np.ndarray) -> int:
         """Append time-aligned [N, C] dry and wet frames."""
